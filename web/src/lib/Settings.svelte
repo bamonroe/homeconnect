@@ -22,7 +22,7 @@
         api.retention(), api.transcode(), api.syncSettings(), api.encodingSettings(), api.ignoreRules(),
         api.subsSettings(), api.denoiseSettings(),
       ]);
-      cfg = c; tc = t; sync = s; homeText = (s.home_networks || []).join('\n'); encode = e; ignoreRules = ir.rules || []; subs = sb; denoise = dn;
+      cfg = c; tc = t; sync = s; homeText = (s.home_networks || []).join('\n'); hotText = (s.hotspot_networks || []).join('\n'); encode = e; ignoreRules = ir.rules || []; subs = sb; denoise = dn;
     } catch (e) {
       error = e.message;
     }
@@ -79,6 +79,7 @@
 
   // On-the-road profile: a smaller set of files over a phone hotspot.
   let homeText = $state('');
+  let hotText = $state('');
 
   async function patchSync(patch, okMsg) {
     busy = true; error = ''; msg = '';
@@ -86,6 +87,7 @@
       const r = await api.setSync(patch);
       sync = r;
       homeText = (r.home_networks || []).join('\n');
+      hotText = (r.hotspot_networks || []).join('\n');
       msg = okMsg;
       return true;
     } catch (err) {
@@ -111,14 +113,15 @@
 
   const saveRoadTypes = () => patchSync({ road_types: sync.road_types }, 'On-the-road data saved.');
 
-  const saveHome = () =>
-    patchSync({ home_networks: homeText.split('\n').map((x) => x.trim()).filter(Boolean) }, 'Home networks saved.');
+  const lines = (t) => t.split('\n').map((x) => x.trim()).filter(Boolean);
+  const saveNets = () =>
+    patchSync({ home_networks: lines(homeText), hotspot_networks: lines(hotText) }, 'Networks saved.');
 
-  function addHome(ssid) {
-    const list = homeText.split('\n').map((x) => x.trim()).filter(Boolean);
+  function addHotspot(ssid) {
+    const list = lines(hotText);
     if (!list.includes(ssid)) list.push(ssid);
-    homeText = list.join('\n');
-    saveHome();
+    hotText = list.join('\n');
+    saveNets();
   }
 
   function ago(secs) {
@@ -403,12 +406,12 @@
 
         <h4>On the road (phone hotspot)</h4>
         <p class="muted small">
-          Sync only a small set of files while the device is away from home, so live syncing
-          over a phone's hotspot doesn't pull video over mobile data. It counts as away when
-          the device reports a metered connection, or, if you list home Wi-Fi networks below,
-          whenever it's on any other network or no Wi-Fi at all. Skipped files stay on the
-          device and sync once it's home. <strong>Pull full-res</strong> still pulls
-          everything when you ask for it.
+          Sync only a small set of files while the device is on mobile data, so live syncing
+          over a phone's hotspot doesn't pull video over it. That's when it's on a hotspot
+          listed below, on its own SIM (no Wi-Fi), or on a connection the device reports as
+          metered. Every other Wi-Fi gets the default data above. Skipped files stay on the
+          device and sync on the next normal Wi-Fi. <strong>Pull full-res</strong> still
+          pulls everything when you ask for it.
         </p>
         <label class="toggle">
           <input type="checkbox" checked={sync.road_enabled} disabled={busy} onchange={toggleRoad} />
@@ -419,8 +422,8 @@
             Device {dongle.slice(0, 6)}… is on
             {#if n.ssid}Wi-Fi <strong>{n.ssid}</strong>{:else}no Wi-Fi{/if}{n.metered ? ' (metered)' : ''}
             — <strong>{n.road ? 'on-the-road' : 'home'}</strong> profile, checked {ago(n.at)}.
-            {#if n.ssid && !sync.home_networks.includes(n.ssid)}
-              <button class="link" disabled={busy} onclick={() => addHome(n.ssid)}>Add “{n.ssid}” as home</button>
+            {#if n.ssid && !sync.hotspot_networks.includes(n.ssid)}
+              <button class="link" disabled={busy} onclick={() => addHotspot(n.ssid)}>Mark “{n.ssid}” as a hotspot</button>
             {/if}
           </p>
         {/each}
@@ -438,11 +441,15 @@
           <div class="actions">
             <button disabled={busy} onclick={saveRoadTypes}>Save on-the-road data</button>
           </div>
-          <label>Home Wi-Fi networks, one per line (leave empty to go by the metered flag alone)
-            <textarea rows="3" bind:value={homeText} disabled={busy} placeholder="e.g. MyHomeWiFi"></textarea>
+          <label>Hotspot networks, one per line — always on-the-road
+            <textarea rows="2" bind:value={hotText} disabled={busy} placeholder="e.g. My phone"></textarea>
+          </label>
+          <label>Home networks, one per line — optional and stricter: if any are listed, every
+            other Wi-Fi counts as on-the-road too
+            <textarea rows="2" bind:value={homeText} disabled={busy} placeholder="Leave empty to trust every other Wi-Fi"></textarea>
           </label>
           <div class="actions">
-            <button disabled={busy} onclick={saveHome}>Save home networks</button>
+            <button disabled={busy} onclick={saveNets}>Save networks</button>
           </div>
         {/if}
 
