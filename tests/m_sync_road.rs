@@ -58,6 +58,7 @@ async fn road_profile_settings_round_trip() {
     assert_eq!(s["road_enabled"], json!(false));
     assert_eq!(s["road_types"], json!([]));
     assert_eq!(s["home_networks"], json!([]));
+    assert_eq!(s["hotspot_networks"], json!([]));
     assert_eq!(s["networks"], json!({}));
 
     let resp = app
@@ -73,6 +74,7 @@ async fn road_profile_settings_round_trip() {
                         "road_enabled": true,
                         "road_types": ["rlog", "bogus"],
                         "home_networks": ["conch", " conch ", "", "Garage, 5G"],
+                        "hotspot_networks": ["Bamorang", "Bamorang"],
                     })
                     .to_string(),
                 ))
@@ -85,12 +87,14 @@ async fn road_profile_settings_round_trip() {
     assert_eq!(s["road_enabled"], json!(true));
     assert_eq!(s["road_types"], json!(["rlog"]));
     assert_eq!(s["home_networks"], json!(["conch", "Garage, 5G"]));
+    assert_eq!(s["hotspot_networks"], json!(["Bamorang"]));
 
     // Persisted, and the normal (home) settings are untouched.
     let before_types = s["types"].clone();
     let s = body_json(get(admin.clone()).await).await;
     assert_eq!(s["road_types"], json!(["rlog"]));
     assert_eq!(s["home_networks"], json!(["conch", "Garage, 5G"]));
+    assert_eq!(s["hotspot_networks"], json!(["Bamorang"]));
     assert_eq!(s["types"], before_types);
 
     // Admin-only.

@@ -42,6 +42,8 @@ const ROAD_KEY: &str = "sync_road";
 const ROAD_TYPES_KEY: &str = "sync_road_types";
 /// settings-table key for the home Wi-Fi names (JSON array of SSIDs).
 const HOME_NETS_KEY: &str = "sync_home_networks";
+/// settings-table key for the hotspot Wi-Fi names (JSON array of SSIDs).
+const HOTSPOT_NETS_KEY: &str = "sync_hotspot_networks";
 /// The selectable data types (qlog is always synced — the route needs it — so it
 /// isn't listed here).
 pub const OPTIONAL_TYPES: [&str; 5] = ["qcamera", "fcamera", "dcamera", "ecamera", "rlog"];
@@ -160,16 +162,35 @@ pub async fn set_road_types(state: &AppState, types: &[String]) -> AppResult<()>
     crate::settings::set(state, ROAD_TYPES_KEY, &clean_types(types).join(",")).await
 }
 
-/// Wi-Fi names (SSIDs) that count as home. Stored as JSON because an SSID can
-/// contain commas.
+/// Wi-Fi names (SSIDs) that count as home. When any are listed, every other
+/// network counts as on the road.
 pub async fn get_home_networks(state: &AppState) -> Vec<String> {
-    crate::settings::get(state, HOME_NETS_KEY)
+    get_ssids(state, HOME_NETS_KEY).await
+}
+
+pub async fn set_home_networks(state: &AppState, nets: &[String]) -> AppResult<()> {
+    set_ssids(state, HOME_NETS_KEY, nets).await
+}
+
+/// Wi-Fi names (SSIDs) that always count as on the road: phone hotspots.
+pub async fn get_hotspot_networks(state: &AppState) -> Vec<String> {
+    get_ssids(state, HOTSPOT_NETS_KEY).await
+}
+
+pub async fn set_hotspot_networks(state: &AppState, nets: &[String]) -> AppResult<()> {
+    set_ssids(state, HOTSPOT_NETS_KEY, nets).await
+}
+
+/// A list of SSIDs, stored as JSON because an SSID can contain commas.
+async fn get_ssids(state: &AppState, key: &str) -> Vec<String> {
+    crate::settings::get(state, key)
         .await
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
-pub async fn set_home_networks(state: &AppState, nets: &[String]) -> AppResult<()> {
+/// Save a list of SSIDs, trimmed, without blanks or duplicates.
+async fn set_ssids(state: &AppState, key: &str, nets: &[String]) -> AppResult<()> {
     let mut clean: Vec<String> = Vec::new();
     for n in nets.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
         if !clean.iter().any(|c| c == n) {
@@ -177,7 +198,7 @@ pub async fn set_home_networks(state: &AppState, nets: &[String]) -> AppResult<(
         }
     }
     let json = serde_json::to_string(&clean).map_err(|e| crate::error::AppError::Other(e.into()))?;
-    crate::settings::set(state, HOME_NETS_KEY, &json).await
+    crate::settings::set(state, key, &json).await
 }
 
 /// What the device's network looked like at its last scan.
@@ -232,12 +253,17 @@ fn parse_network(listing: &str) -> (bool, String) {
     (metered, ssid)
 }
 
-/// Does the on-the-road profile apply? Only when it's turned on, and then when
-/// the device says its connection is metered, or when home networks are listed
-/// and the device isn't on one of them. An empty SSID (cellular modem, or no
-/// answer) counts as away, so an unknown network gets the smaller set.
-fn is_road(enabled: bool, metered: bool, ssid: &str, home: &[String]) -> bool {
-    enabled && (metered || (!home.is_empty() && !home.iter().any(|h| h == ssid)))
+/// Does the on-the-road profile apply? Only when it's turned on, and then when:
+/// the device says its connection is metered; it isn't on Wi-Fi (its own
+/// cellular modem, or no answer); it's on a listed hotspot; or home networks
+/// are listed and it isn't on one of them. With no home list, any Wi-Fi that
+/// isn't a listed hotspot gets the normal types.
+fn is_road(enabled: bool, metered: bool, ssid: &str, home: &[String], hotspots: &[String]) -> bool {
+    enabled
+        && (metered
+            || ssid.is_empty()
+            || hotspots.iter().any(|h| h == ssid)
+            || (!home.is_empty() && !home.iter().any(|h| h == ssid)))
 }
 
 /// Normalise a requested type list to the known optional types (order preserved).
@@ -441,6 +467,7 @@ pub async fn scan(state: &AppState, device: &Device, opts: SyncOpts) -> AppResul
         metered,
         &ssid,
         &get_home_networks(state).await,
+        &get_hotspot_networks(state).await,
     );
     note_network(&device.dongle_id, NetSeen { ssid, metered, road, at: crate::db::now_secs() });
 
@@ -763,16 +790,21 @@ mod tests {
     #[test]
     fn road_profile_rules() {
         let home = vec!["conch".to_string()];
+        let hot = vec!["Bamorang".to_string()];
         // Off: never the road profile.
-        assert!(!is_road(false, true, "phone", &home));
+        assert!(!is_road(false, true, "Bamorang", &home, &hot));
         // Metered always counts, even on a home network.
-        assert!(is_road(true, true, "conch", &home));
-        // Home list set: anything else (including no Wi-Fi) is the road.
-        assert!(!is_road(true, false, "conch", &home));
-        assert!(is_road(true, false, "phone", &home));
-        assert!(is_road(true, false, "", &home));
-        // No home list: only the metered flag decides.
-        assert!(!is_road(true, false, "phone", &[]));
+        assert!(is_road(true, true, "conch", &home, &[]));
+        // Not on Wi-Fi (the device's own modem) is always the road.
+        assert!(is_road(true, false, "", &[], &[]));
+        // No lists: every Wi-Fi gets the normal types.
+        assert!(!is_road(true, false, "Parents", &[], &[]));
+        // A listed hotspot is the road; other Wi-Fi isn't.
+        assert!(is_road(true, false, "Bamorang", &[], &hot));
+        assert!(!is_road(true, false, "Parents", &[], &hot));
+        // Home list set: anything not on it is the road.
+        assert!(!is_road(true, false, "conch", &home, &[]));
+        assert!(is_road(true, false, "Parents", &home, &[]));
     }
 
     #[test]

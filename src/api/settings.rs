@@ -118,6 +118,7 @@ async fn sync_json(state: &AppState) -> Value {
         "road_enabled": crate::devsync::is_road_enabled(state).await,
         "road_types": crate::devsync::get_road_types(state).await,
         "home_networks": crate::devsync::get_home_networks(state).await,
+        "hotspot_networks": crate::devsync::get_hotspot_networks(state).await,
         "networks": crate::devsync::networks_seen(),
     })
 }
@@ -132,6 +133,7 @@ pub struct SyncSettings {
     pub road_enabled: Option<bool>,
     pub road_types: Option<Vec<String>>,
     pub home_networks: Option<Vec<String>>,
+    pub hotspot_networks: Option<Vec<String>>,
 }
 
 /// POST /v1/admin/sync — update the on/off toggle and/or loop interval (runtime;
@@ -169,6 +171,10 @@ pub async fn set_sync(
     if let Some(nets) = &req.home_networks {
         crate::devsync::set_home_networks(&state, nets).await?;
         tracing::info!(user = %user.username, count = nets.len(), "home networks set");
+    }
+    if let Some(nets) = &req.hotspot_networks {
+        crate::devsync::set_hotspot_networks(&state, nets).await?;
+        tracing::info!(user = %user.username, count = nets.len(), "hotspot networks set");
     }
     let mut out = sync_json(&state).await;
     out["ok"] = json!(true);
