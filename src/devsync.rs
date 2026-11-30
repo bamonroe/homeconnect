@@ -11,7 +11,10 @@
 //! `qlog` + `qcamera`; full-res cameras + `rlog` are pulled on demand per route.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+use serde::Serialize;
 
 use crate::device_ssh;
 use crate::error::AppResult;
@@ -32,6 +35,13 @@ const MIN_INTERVAL_SECS: u64 = 10;
 const TYPES_KEY: &str = "sync_types";
 /// settings-table key for the "delete device copy after a safe pull" toggle.
 const AUTOPRUNE_KEY: &str = "device_autoprune";
+/// settings-table key for the on-the-road profile toggle.
+const ROAD_KEY: &str = "sync_road";
+/// settings-table key for the types synced on the road (comma list; empty =
+/// qlog only).
+const ROAD_TYPES_KEY: &str = "sync_road_types";
+/// settings-table key for the home Wi-Fi names (JSON array of SSIDs).
+const HOME_NETS_KEY: &str = "sync_home_networks";
 /// The selectable data types (qlog is always synced — the route needs it — so it
 /// isn't listed here).
 pub const OPTIONAL_TYPES: [&str; 5] = ["qcamera", "fcamera", "dcamera", "ecamera", "rlog"];
@@ -125,6 +135,109 @@ pub async fn get_sync_types(state: &AppState) -> Vec<String> {
 /// Set the default sync types (unknown tokens are dropped; order normalised).
 pub async fn set_sync_types(state: &AppState, types: &[String]) -> AppResult<()> {
     crate::settings::set(state, TYPES_KEY, &clean_types(types).join(",")).await
+}
+
+/// Is the on-the-road profile on? Off by default: every network then gets the
+/// normal sync types.
+pub async fn is_road_enabled(state: &AppState) -> bool {
+    matches!(crate::settings::get(state, ROAD_KEY).await.as_deref(), Some("1") | Some("true"))
+}
+
+pub async fn set_road_enabled(state: &AppState, on: bool) -> AppResult<()> {
+    crate::settings::set(state, ROAD_KEY, if on { "1" } else { "0" }).await
+}
+
+/// The data types synced while the device is on the road (qlog is always
+/// pulled on top). Defaults to none, i.e. the driving log only.
+pub async fn get_road_types(state: &AppState) -> Vec<String> {
+    crate::settings::get(state, ROAD_TYPES_KEY)
+        .await
+        .map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+pub async fn set_road_types(state: &AppState, types: &[String]) -> AppResult<()> {
+    crate::settings::set(state, ROAD_TYPES_KEY, &clean_types(types).join(",")).await
+}
+
+/// Wi-Fi names (SSIDs) that count as home. Stored as JSON because an SSID can
+/// contain commas.
+pub async fn get_home_networks(state: &AppState) -> Vec<String> {
+    crate::settings::get(state, HOME_NETS_KEY)
+        .await
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub async fn set_home_networks(state: &AppState, nets: &[String]) -> AppResult<()> {
+    let mut clean: Vec<String> = Vec::new();
+    for n in nets.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        if !clean.iter().any(|c| c == n) {
+            clean.push(n.to_string());
+        }
+    }
+    let json = serde_json::to_string(&clean).map_err(|e| crate::error::AppError::Other(e.into()))?;
+    crate::settings::set(state, HOME_NETS_KEY, &json).await
+}
+
+/// What the device's network looked like at its last scan.
+#[derive(Clone, Serialize)]
+pub struct NetSeen {
+    /// Wi-Fi name, empty when not on Wi-Fi (or the device couldn't say).
+    pub ssid: String,
+    /// openpilot's `NetworkMetered` param.
+    pub metered: bool,
+    /// Whether the on-the-road profile applied.
+    pub road: bool,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+fn seen_map() -> &'static Mutex<HashMap<String, NetSeen>> {
+    static M: OnceLock<Mutex<HashMap<String, NetSeen>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The network each device was on at its last scan (dongle → state), since
+/// this server started.
+pub fn networks_seen() -> HashMap<String, NetSeen> {
+    seen_map().lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+/// Remember a device's network, logging when it switches profile.
+fn note_network(dongle: &str, seen: NetSeen) {
+    let Ok(mut m) = seen_map().lock() else { return };
+    let prev = m.get(dongle).map(|p| p.road);
+    if prev != Some(seen.road) {
+        tracing::info!(
+            %dongle, ssid = %seen.ssid, metered = seen.metered,
+            "devsync: {} profile", if seen.road { "on-the-road" } else { "home" }
+        );
+    }
+    m.insert(dongle.to_string(), seen);
+}
+
+/// The network lines `scan` asks for ahead of its file listing:
+/// `HC_METERED=<0|1>` and `HC_SSID=<name>`.
+fn parse_network(listing: &str) -> (bool, String) {
+    let mut metered = false;
+    let mut ssid = String::new();
+    for line in listing.lines() {
+        if let Some(v) = line.strip_prefix("HC_METERED=") {
+            metered = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("HC_SSID=") {
+            ssid = v.trim_end_matches('\r').to_string();
+        }
+    }
+    (metered, ssid)
+}
+
+/// Does the on-the-road profile apply? Only when it's turned on, and then when
+/// the device says its connection is metered, or when home networks are listed
+/// and the device isn't on one of them. An empty SSID (cellular modem, or no
+/// answer) counts as away, so an unknown network gets the smaller set.
+fn is_road(enabled: bool, metered: bool, ssid: &str, home: &[String]) -> bool {
+    enabled && (metered || (!home.is_empty() && !home.iter().any(|h| h == ssid)))
 }
 
 /// Normalise a requested type list to the known optional types (order preserved).
@@ -314,20 +427,46 @@ pub async fn scan(state: &AppState, device: &Device, opts: SyncOpts) -> AppResul
         ));
     }
 
-    // One round-trip to enumerate every segment file on the device.
-    let cmd = format!("find {REALDATA_DIR} -maxdepth 2 -type f 2>/dev/null");
+    // One round-trip: the device's network (for the on-the-road profile), then
+    // every segment file on it.
+    let cmd = format!(
+        "printf 'HC_METERED=%s\\n' \"$(cat /data/params/d/NetworkMetered 2>/dev/null)\"; \
+         printf 'HC_SSID=%s\\n' \"$(iwgetid -r 2>/dev/null)\"; \
+         find {REALDATA_DIR} -maxdepth 2 -type f 2>/dev/null"
+    );
     let listing = device_ssh::run(state, &addr, &cmd).await?;
+    let (metered, ssid) = parse_network(&listing);
+    let road = is_road(
+        is_road_enabled(state).await,
+        metered,
+        &ssid,
+        &get_home_networks(state).await,
+    );
+    note_network(&device.dongle_id, NetSeen { ssid, metered, road, at: crate::db::now_secs() });
 
     // What's already registered (so we only enqueue what still needs work).
     let reg = load_registration(state, &device.dongle_id).await?;
 
     // Type resolution: a forced list (explicit pull), or per-route (the route's
     // override, else the global default) so a drive the user trimmed in Manage
-    // data isn't re-pulled.
+    // data isn't re-pulled. On the road the default is the road set, and an
+    // override is cut down to it, so nothing big goes over a metered link
+    // unless explicitly asked for.
     let forced = opts.types.as_ref();
-    let global = if forced.is_none() { get_sync_types(state).await } else { Vec::new() };
-    let overrides = if forced.is_none() {
-        load_route_overrides(state, &device.dongle_id).await?
+    let road_types = if road { get_road_types(state).await } else { Vec::new() };
+    let global = match (forced, road) {
+        (Some(_), _) => Vec::new(),
+        (None, true) => road_types.clone(),
+        (None, false) => get_sync_types(state).await,
+    };
+    let overrides: HashMap<String, Option<Vec<String>>> = if forced.is_none() {
+        let mut o = load_route_overrides(state, &device.dongle_id).await?;
+        if road {
+            for list in o.values_mut().flatten() {
+                list.retain(|t| road_types.contains(t));
+            }
+        }
+        o
     } else {
         HashMap::new()
     };
@@ -611,6 +750,29 @@ mod tests {
         assert!(locked.contains(&("0000022d--aa".to_string(), 1)));
         assert!(!locked.contains(&("0000022d--aa".to_string(), 0)));
         assert_eq!(locked.len(), 1);
+    }
+
+    #[test]
+    fn reads_network_lines() {
+        let l = "HC_METERED=1\nHC_SSID=Pixel hotspot, 5G\n/data/media/0/realdata/a--b--0/qlog.zst\n";
+        assert_eq!(parse_network(l), (true, "Pixel hotspot, 5G".to_string()));
+        assert_eq!(parse_network("HC_METERED=\nHC_SSID=\n"), (false, String::new()));
+        assert_eq!(parse_network(""), (false, String::new()));
+    }
+
+    #[test]
+    fn road_profile_rules() {
+        let home = vec!["conch".to_string()];
+        // Off: never the road profile.
+        assert!(!is_road(false, true, "phone", &home));
+        // Metered always counts, even on a home network.
+        assert!(is_road(true, true, "conch", &home));
+        // Home list set: anything else (including no Wi-Fi) is the road.
+        assert!(!is_road(true, false, "conch", &home));
+        assert!(is_road(true, false, "phone", &home));
+        assert!(is_road(true, false, "", &home));
+        // No home list: only the metered flag decides.
+        assert!(!is_road(true, false, "phone", &[]));
     }
 
     #[test]

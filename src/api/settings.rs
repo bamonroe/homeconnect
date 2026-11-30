@@ -104,13 +104,22 @@ pub async fn get_sync(
     AuthUser(user): AuthUser,
 ) -> AppResult<Json<Value>> {
     require_admin(&user)?;
-    Ok(Json(json!({
-        "enabled": crate::devsync::is_enabled(&state).await,
-        "interval_secs": crate::devsync::get_interval(&state).await,
-        "types": crate::devsync::get_sync_types(&state).await,
+    Ok(Json(sync_json(&state).await))
+}
+
+/// The drive-sync settings, plus the network each device was last seen on.
+async fn sync_json(state: &AppState) -> Value {
+    json!({
+        "enabled": crate::devsync::is_enabled(state).await,
+        "interval_secs": crate::devsync::get_interval(state).await,
+        "types": crate::devsync::get_sync_types(state).await,
         "all_types": crate::devsync::all_types(),
-        "autoprune": crate::devsync::is_autoprune_enabled(&state).await,
-    })))
+        "autoprune": crate::devsync::is_autoprune_enabled(state).await,
+        "road_enabled": crate::devsync::is_road_enabled(state).await,
+        "road_types": crate::devsync::get_road_types(state).await,
+        "home_networks": crate::devsync::get_home_networks(state).await,
+        "networks": crate::devsync::networks_seen(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -119,6 +128,10 @@ pub struct SyncSettings {
     pub interval_secs: Option<u64>,
     pub types: Option<Vec<String>>,
     pub autoprune: Option<bool>,
+    /// On-the-road profile: on/off, the types it syncs, and the home Wi-Fi names.
+    pub road_enabled: Option<bool>,
+    pub road_types: Option<Vec<String>>,
+    pub home_networks: Option<Vec<String>>,
 }
 
 /// POST /v1/admin/sync — update the on/off toggle and/or loop interval (runtime;
@@ -145,14 +158,21 @@ pub async fn set_sync(
         crate::devsync::set_autoprune(&state, on).await?;
         tracing::info!(user = %user.username, "device autoprune {}", if on { "on" } else { "off" });
     }
-    Ok(Json(json!({
-        "ok": true,
-        "enabled": crate::devsync::is_enabled(&state).await,
-        "interval_secs": crate::devsync::get_interval(&state).await,
-        "types": crate::devsync::get_sync_types(&state).await,
-        "all_types": crate::devsync::all_types(),
-        "autoprune": crate::devsync::is_autoprune_enabled(&state).await,
-    })))
+    if let Some(on) = req.road_enabled {
+        crate::devsync::set_road_enabled(&state, on).await?;
+        tracing::info!(user = %user.username, "on-the-road sync profile {}", if on { "on" } else { "off" });
+    }
+    if let Some(types) = &req.road_types {
+        crate::devsync::set_road_types(&state, types).await?;
+        tracing::info!(user = %user.username, "on-the-road sync types set to {:?}", types);
+    }
+    if let Some(nets) = &req.home_networks {
+        crate::devsync::set_home_networks(&state, nets).await?;
+        tracing::info!(user = %user.username, count = nets.len(), "home networks set");
+    }
+    let mut out = sync_json(&state).await;
+    out["ok"] = json!(true);
+    Ok(Json(out))
 }
 
 /// GET /v1/admin/encoding — background movie-encoder on/off + sweep interval +
