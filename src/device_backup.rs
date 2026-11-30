@@ -352,6 +352,236 @@ pub async fn delete(state: &AppState, dongle: &str, id: i64) -> AppResult<()> {
     Ok(())
 }
 
+// ── Restore ──────────────────────────────────────────────────────────────────
+
+/// What a restore would change on the device.
+#[derive(Debug, Default, PartialEq)]
+pub struct Plan {
+    /// `(key, base64 value)` to write.
+    pub writes: Vec<(String, String)>,
+    /// Keys set now that weren't set when the backup was taken (back to default).
+    pub resets: Vec<String>,
+    pub unchanged: Vec<String>,
+    /// `(key, why)` not restored.
+    pub skipped: Vec<(String, String)>,
+}
+
+fn valid_key(k: &str) -> bool {
+    !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Diff a backup against the device's current state. Only keys the *running*
+/// build still flags `BACKUP` (or `EXTRA_KEYS`) are touched, so settings a newer
+/// version dropped or renamed are reported instead of written blind.
+pub fn plan(saved: &Snapshot, current: &Snapshot) -> Plan {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let allowed = |k: &str| {
+        !SKIP_KEYS.contains(&k)
+            && (EXTRA_KEYS.contains(&k) || current.known_keys.iter().any(|x| x == k))
+    };
+    let mut p = Plan::default();
+    for (k, v) in &saved.params {
+        if !valid_key(k) || b64.decode(v).is_err() {
+            p.skipped.push((k.clone(), "unreadable in the backup".into()));
+        } else if !allowed(k) {
+            p.skipped.push((k.clone(), "not a setting in this version".into()));
+        } else if current.params.get(k) == Some(v) {
+            p.unchanged.push(k.clone());
+        } else {
+            p.writes.push((k.clone(), v.clone()));
+        }
+    }
+    for k in current.params.keys() {
+        let known_then = saved.known_keys.iter().any(|x| x == k) || EXTRA_KEYS.contains(&k.as_str());
+        if known_then && !saved.params.contains_key(k) && allowed(k) && valid_key(k) {
+            p.resets.push(k.clone());
+        }
+    }
+    p
+}
+
+/// Shell applying a plan with openpilot's atomic param write; prints `FAIL key`
+/// for anything that didn't land. Keys are validated identifiers and values are
+/// base64 (no quotes), so both are safe inside the quoting used here.
+fn apply_script(p: &Plan) -> String {
+    let mut s = String::from(
+        "w() { T=$(mktemp /data/params/.tmp_value_XXXXXX) && printf '%s' \"$2\" | base64 -d > \"$T\" && \
+         flock /data/params/.lock mv \"$T\" \"/data/params/d/$1\" && chmod 600 \"/data/params/d/$1\" || echo \"FAIL $1\"; }\n\
+         r() { flock /data/params/.lock rm -f \"/data/params/d/$1\" || echo \"FAIL $1\"; }\n",
+    );
+    for (k, v) in &p.writes {
+        s.push_str(&format!("w {k} '{v}'\n"));
+    }
+    for k in &p.resets {
+        s.push_str(&format!("r {k}\n"));
+    }
+    s.push_str("true\n");
+    s
+}
+
+/// What to do about the driving model.
+#[derive(Debug, Clone, PartialEq)]
+enum ModelStep {
+    Unchanged,
+    Default,
+    /// Select catalog `index` (or look it up once the catalog has downloaded).
+    Select(Option<i64>, ModelRef),
+}
+
+fn find_model(catalog: &Value, want: &ModelRef) -> Option<i64> {
+    catalog.get("available")?.as_array()?.iter().find_map(|m| {
+        let short = m.get("short").and_then(Value::as_str).unwrap_or("");
+        let name = m.get("name").and_then(Value::as_str).unwrap_or("");
+        ((!want.short.is_empty() && short == want.short) || (!want.name.is_empty() && name == want.name))
+            .then(|| m.get("index").and_then(Value::as_i64))
+            .flatten()
+    })
+}
+
+fn catalog_empty(catalog: &Value) -> bool {
+    catalog.get("available").and_then(Value::as_array).is_none_or(|a| a.is_empty())
+}
+
+/// What restoring backup `id` would change, without touching the device.
+pub async fn preview(state: &AppState, dongle: &str, addr: &str, id: i64) -> AppResult<Value> {
+    let (_, saved) = load(state, dongle, id).await?;
+    let current = capture(state, addr).await?;
+    let p = plan(&saved, &current);
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let text = |v: Option<&String>| -> String {
+        v.and_then(|v| b64.decode(v).ok())
+            .map(|raw| String::from_utf8(raw).map(|s| if s.len() > 120 { format!("({} bytes)", s.len()) } else { s })
+                .unwrap_or_else(|_| "(binary)".into()))
+            .unwrap_or_else(|| "(default)".into())
+    };
+    let hide = |k: &str, v: String| if SECRET_KEYS.contains(&k) { "(hidden)".to_string() } else { v };
+    let model_name = |m: &Option<ModelRef>| m.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "default model".into());
+    Ok(json!({
+        "changes": p.writes.iter().map(|(k, v)| json!({
+            "key": k, "now": hide(k, text(current.params.get(k))), "backup": hide(k, text(Some(v))),
+        })).chain(p.resets.iter().map(|k| json!({
+            "key": k, "now": hide(k, text(current.params.get(k))), "backup": "(default)",
+        }))).collect::<Vec<_>>(),
+        "unchanged": p.unchanged.len(),
+        "skipped": p.skipped.iter().map(|(k, why)| json!({ "key": k, "why": why })).collect::<Vec<_>>(),
+        "model": { "now": model_name(&current.model), "backup": model_name(&saved.model) },
+    }))
+}
+
+/// Put a backup back on the device: settings now (car must be off), then — in
+/// the background — the driving model (waiting for the catalog and the
+/// download, since a reboot cancels a model download) and, if asked, a reboot so
+/// everything takes effect. A `pre-restore` backup is taken first, so a restore
+/// can itself be undone.
+pub async fn restore(state: &AppState, dongle: &str, addr: &str, id: i64, reboot: bool) -> AppResult<Value> {
+    let (_, saved) = load(state, dongle, id).await?;
+    crate::device_update::require_offroad(state, addr).await?;
+    let current = capture(state, addr).await?;
+    store(state, dongle, &current, "pre-restore").await?;
+
+    let p = plan(&saved, &current);
+    let mut failed: Vec<String> = Vec::new();
+    if !p.writes.is_empty() || !p.resets.is_empty() {
+        let out = device_ssh::run(state, addr, &apply_script(&p)).await?;
+        failed = out.lines().filter_map(|l| l.strip_prefix("FAIL ")).map(str::to_string).collect();
+    }
+
+    let (step, model_note) = match (&saved.model, &current.model) {
+        (None, None) => (ModelStep::Unchanged, "default model (unchanged)".to_string()),
+        (None, Some(_)) => (ModelStep::Default, "switching back to the default model".to_string()),
+        (Some(m), Some(c)) if c.short == m.short => (ModelStep::Unchanged, format!("{} (unchanged)", m.name)),
+        (Some(m), _) => {
+            let catalog = crate::model_select::get_models(state, addr).await.unwrap_or(Value::Null);
+            match find_model(&catalog, m) {
+                Some(i) => (ModelStep::Select(Some(i), m.clone()), format!("switching to {} (downloading)", m.name)),
+                None if catalog_empty(&catalog) => (
+                    ModelStep::Select(None, m.clone()),
+                    format!("{}: waiting for the model list to download", m.name),
+                ),
+                None => (ModelStep::Unchanged, format!("{} isn't offered by this version — pick a model in Device settings", m.name)),
+            }
+        }
+    };
+
+    let _ = crate::device_params::refresh(state, dongle, addr).await;
+    let changed = !p.writes.is_empty() || !p.resets.is_empty() || step != ModelStep::Unchanged;
+    let will_reboot = reboot && changed;
+    {
+        let (st, a) = (state.clone(), addr.to_string());
+        tokio::spawn(async move { finish(&st, &a, step, will_reboot).await });
+    }
+    tracing::info!(dongle, id, writes = p.writes.len(), resets = p.resets.len(), "device backup restored");
+    Ok(json!({
+        "written": p.writes.iter().map(|(k, _)| k.clone()).filter(|k| !failed.contains(k)).collect::<Vec<_>>(),
+        "reset": p.resets,
+        "unchanged": p.unchanged.len(),
+        "skipped": p.skipped.iter().map(|(k, why)| json!({ "key": k, "why": why })).collect::<Vec<_>>(),
+        "failed": failed,
+        "model": model_note,
+        "reboot": will_reboot,
+    }))
+}
+
+/// Background tail of a restore: the model switch, then the reboot.
+async fn finish(state: &AppState, addr: &str, step: ModelStep, reboot: bool) {
+    use std::time::Duration;
+    let tick = Duration::from_secs(10);
+    match step {
+        ModelStep::Unchanged => {}
+        ModelStep::Default => {
+            if let Err(e) = crate::model_select::use_default(state, addr).await {
+                tracing::warn!("restore: default model: {e}");
+            }
+        }
+        ModelStep::Select(index, want) => {
+            // Wait (up to 5 min) for the catalog if it hasn't been fetched yet.
+            let mut index = index;
+            for _ in 0..30 {
+                if index.is_some() {
+                    break;
+                }
+                tokio::time::sleep(tick).await;
+                if let Ok(c) = crate::model_select::get_models(state, addr).await {
+                    index = find_model(&c, &want);
+                    if index.is_none() && !catalog_empty(&c) {
+                        break;
+                    }
+                }
+            }
+            let Some(i) = index else {
+                tracing::warn!(model = %want.name, "restore: model not in the device's catalog");
+                return finish_reboot(state, addr, reboot).await;
+            };
+            if let Err(e) = crate::model_select::select(state, addr, i).await {
+                tracing::warn!("restore: model select: {e}");
+                return finish_reboot(state, addr, reboot).await;
+            }
+            // A reboot clears the pending download, so wait (up to 15 min) for
+            // the device to activate the model before rebooting.
+            for _ in 0..90 {
+                tokio::time::sleep(tick).await;
+                let active = device_ssh::run(state, addr, &format!("cat /data/params/d/{MODEL_KEY} 2>/dev/null | base64 -w0"))
+                    .await
+                    .ok()
+                    .and_then(|b| parse_model(b.trim()));
+                if active.is_some_and(|m| m.short == want.short) {
+                    tracing::info!(model = %want.name, "restore: model active");
+                    break;
+                }
+            }
+        }
+    }
+    finish_reboot(state, addr, reboot).await;
+}
+
+async fn finish_reboot(state: &AppState, addr: &str, reboot: bool) {
+    if reboot {
+        if let Err(e) = crate::device_update::reboot(state, addr).await {
+            tracing::warn!("restore: reboot skipped: {e}");
+        }
+    }
+}
+
 /// On athena connect: back up if the last check is over an hour old.
 pub async fn on_connect(state: &AppState, dongle: &str) {
     let Ok(Some(d)) = crate::access::load_device(state, dongle).await else { return };
@@ -423,5 +653,47 @@ mod tests {
         assert!(s.contains("ModelManager_ModelsCache|LiveDelay) continue"));
         assert!(s.contains("SunnylinkEnabled"));
         assert!(s.contains(TS_STATE));
+    }
+    #[test]
+    fn plan_respects_the_running_versions_keys() {
+        let mut saved = Snapshot::default();
+        saved.known_keys = vec!["Mads".into(), "IsMetric".into(), "OldThing".into(), "Brightness".into()];
+        saved.params.insert("Mads".into(), b64("1"));
+        saved.params.insert("IsMetric".into(), b64("0"));
+        saved.params.insert("OldThing".into(), b64("1"));
+        saved.params.insert("SunnylinkEnabled".into(), b64("1"));
+        saved.params.insert("bad key".into(), b64("1"));
+        let mut cur = Snapshot::default();
+        cur.known_keys = vec!["Mads".into(), "IsMetric".into(), "Brightness".into(), "NewThing".into()];
+        cur.params.insert("Mads".into(), b64("0"));
+        cur.params.insert("IsMetric".into(), b64("0"));
+        cur.params.insert("Brightness".into(), b64("50"));
+        cur.params.insert("NewThing".into(), b64("1"));
+        let p = plan(&saved, &cur);
+        let w: Vec<&str> = p.writes.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(w, vec!["Mads", "SunnylinkEnabled"]);
+        assert_eq!(p.unchanged, vec!["IsMetric"]);
+        // Brightness was a known key but unset in the backup → back to default;
+        // NewThing didn't exist then → left alone.
+        assert_eq!(p.resets, vec!["Brightness"]);
+        let sk: Vec<&str> = p.skipped.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(sk, vec!["OldThing", "bad key"]);
+        let script = apply_script(&p);
+        assert!(script.contains(&format!("w Mads '{}'", b64("1"))));
+        assert!(script.contains("r Brightness"));
+        assert!(!script.contains("bad key"));
+    }
+
+    #[test]
+    fn finds_models_by_short_or_name() {
+        let cat = json!({"available": [
+            {"index": 53, "short": "WMIV12", "name": "WMI V12 (January 13, 2026)"},
+            {"index": 80, "short": "SCM2", "name": "Smoked Cheddar Model (November 24, 2026)"},
+        ]});
+        let want = |s: &str, n: &str| ModelRef { short: s.into(), name: n.into() };
+        assert_eq!(find_model(&cat, &want("WMIV12", "")), Some(53));
+        assert_eq!(find_model(&cat, &want("RENAMED", "Smoked Cheddar Model (November 24, 2026)")), Some(80));
+        assert_eq!(find_model(&cat, &want("NOPE", "Nope")), None);
+        assert!(catalog_empty(&json!({"available": []})) && catalog_empty(&Value::Null));
     }
 }

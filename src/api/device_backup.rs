@@ -2,6 +2,7 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::access::can_manage_device;
@@ -59,4 +60,38 @@ pub async fn delete(
     can_manage_device(&state, &user, &dongle).await?;
     device_backup::delete(&state, &dongle, id).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct RestoreReq {
+    /// Reboot the comma afterwards so the settings take effect (default on).
+    #[serde(default = "yes")]
+    pub reboot: bool,
+    /// Only report what would change.
+    #[serde(default)]
+    pub preview: bool,
+}
+fn yes() -> bool {
+    true
+}
+
+/// POST /v1/devices/:dongle/backups/:id/restore — put a backup's settings and
+/// model back on the device (online, car off). Returns what changed; with
+/// `preview` only what would change.
+pub async fn restore(
+    State(state): State<AppState>,
+    Path((dongle, id)): Path<(String, i64)>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<RestoreReq>,
+) -> AppResult<Json<Value>> {
+    let device = can_manage_device(&state, &user, &dongle).await?;
+    if device.online == 0 || device.last_addr.is_empty() {
+        return Err(AppError::BadRequest("device must be online to restore to it".into()));
+    }
+    if req.preview {
+        return Ok(Json(device_backup::preview(&state, &dongle, &device.last_addr, id).await?));
+    }
+    let report = device_backup::restore(&state, &dongle, &device.last_addr, id, req.reboot).await?;
+    tracing::info!(user = %user.username, %dongle, id, "device backup restore");
+    Ok(Json(report))
 }

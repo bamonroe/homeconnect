@@ -113,7 +113,7 @@ fn parse_status(out: &str) -> Value {
 
 /// Re-read the car's state and refuse if it isn't off. Never trust a cached
 /// value here — the car may have been started since the page was loaded.
-async fn require_offroad(state: &AppState, addr: &str) -> AppResult<()> {
+pub async fn require_offroad(state: &AppState, addr: &str) -> AppResult<()> {
     let out = device_ssh::run(state, addr, &read_snippet("IsOffroad")).await?;
     if out.trim() == "1" {
         return Ok(());
