@@ -252,7 +252,7 @@ They use synthetic ES256 devices (openssl) and synthetic/real cereal qlogs:
 `m4_spa`, `m5_transcode`, `m6_retention`, `m7_devsync` (shared ingest core +
 idempotency; `devsync.rs` also has inline unit tests for the realdata path parser
 and tier filter), `m_pairing`, `m_onboard`, `m_manage` (zip download + delete),
-`m_transcode_device`, `m_sync_road` (on-the-road profile settings round trip), `m10_follow` (radarState lead → telemetry, following
+`m_transcode_device`, `m_sync_road` (on-the-road profile settings round trip), `m_sync_priority` (pull order round trip + live queue reorder; `sync_queue.rs` has inline ordering tests), `m10_follow` (radarState lead → telemetry, following
 stats, stale-lead drop, speed floor), `m9_ev` (EV decode, energy totals in either rlog/qlog
 order, non-IONIQ gating), `m_subs` (subtitle status/serve/delete + public-share
 access; `subs.rs` has inline unit tests for the VTT parse/shift/render round trip).
@@ -310,6 +310,15 @@ Run the full suite before deploying.
   Edit it in Manage data → "Auto-sync for this drive" (`GET/POST /v1/route/{fullname}/sync`). The device's `continue.sh` still exports
   `API_HOST` etc. for athena/registration — only the *uploader* is bypassed. An
   in-flight guard in `ConnectionManager` keeps the two triggers from overlapping.
+  **Pull order**: the queue (`sync_queue.rs`) isn't FIFO; it hands out work by a
+  `Policy` set from Settings → Sync order (`devsync::get_priority`/`set_priority`,
+  keys `sync_priority` = ranked comma list of every type incl. `qlog`, and
+  `sync_by_drive`). By type (default `qlog,qcamera,rlog,fcamera,ecamera,dcamera`):
+  every file of the first type, newest drive first, before any of the next.
+  By drive: finish the newest drive, type rank within it. Route names
+  (`{counter:08x}--…`) sort chronologically, so `Reverse(ts)` = newest. Changing
+  it reorders what's already queued; workers kick the movie sweep when a
+  camera type's last queued file lands, not only when the queue drains.
   **On-the-road profile** (for live sync over a phone hotspot): `scan` prefixes
   its `find` with `HC_METERED=` (the device's `NetworkMetered` param, which
   hardwared writes from `deviceState.networkMetered`; NetworkManager only guesses

@@ -25,6 +25,10 @@ transcoding, plus log **retention**) than the fleet-oriented stacks.
   light 60s loop re-checks any device that's **currently online** (reachability is
   free — athena already tracks it — so the loop never probes a device that's driven
   away). `qlog`+`qcamera` sync automatically; full-res is pulled on demand per drive.
+- **Sync order** — with a backlog, pull type by type (all the driving logs first,
+  then the road video, … full-res last; newest drive first within each) or drive
+  by drive. Reorder the types in Settings → Automatic drive sync; it applies to
+  what's already queued.
 - **On-the-road sync profile** — put the device on a phone's hotspot and drives
   sync live, without video going over mobile data. With the profile on, a listed
   hotspot, the device's own SIM (no Wi-Fi), or a metered connection syncs only a
