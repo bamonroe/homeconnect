@@ -315,9 +315,10 @@ Run the full suite before deploying.
   hardwared writes from `deviceState.networkMetered`; NetworkManager only guesses
   it, from the Android hotspot DHCP hint) and `HC_SSID=` (`iwgetid -r`), so
   detection costs no extra round trip. With `sync_road` on, `is_road` is true
-  when metered, or when `sync_home_networks` (JSON array, SSIDs may hold commas)
-  is non-empty and the SSID isn't in it; an empty SSID (modem, no answer) counts
-  as away. Then the default types are `sync_road_types` (empty = qlog only) and
+  when metered, when the SSID is empty (the device's own modem, or no answer),
+  when it's in `sync_hotspot_networks`, or when `sync_home_networks` is non-empty
+  and the SSID isn't in it (both JSON arrays; SSIDs may hold commas). So with no
+  home list, every Wi-Fi but a listed hotspot syncs normally. Then the default types are `sync_road_types` (empty = qlog only) and
   each per-route override is intersected with them; a forced pull (`Pull
   full-res`) is unaffected. The tailnet address can't tell home from away (it's
   the same IP). `networks_seen()` (in-memory, since start) feeds the Settings
