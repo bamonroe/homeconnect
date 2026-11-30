@@ -22,7 +22,7 @@
         api.retention(), api.transcode(), api.syncSettings(), api.encodingSettings(), api.ignoreRules(),
         api.subsSettings(), api.denoiseSettings(),
       ]);
-      cfg = c; tc = t; sync = s; encode = e; ignoreRules = ir.rules || []; subs = sb; denoise = dn;
+      cfg = c; tc = t; sync = s; homeText = (s.home_networks || []).join('\n'); encode = e; ignoreRules = ir.rules || []; subs = sb; denoise = dn;
     } catch (e) {
       error = e.message;
     }
@@ -75,6 +75,57 @@
     } finally {
       busy = false;
     }
+  }
+
+  // On-the-road profile: a smaller set of files over a phone hotspot.
+  let homeText = $state('');
+
+  async function patchSync(patch, okMsg) {
+    busy = true; error = ''; msg = '';
+    try {
+      const r = await api.setSync(patch);
+      sync = r;
+      homeText = (r.home_networks || []).join('\n');
+      msg = okMsg;
+      return true;
+    } catch (err) {
+      error = err.message;
+      return false;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function toggleRoad(e) {
+    const on = e.currentTarget.checked;
+    if (!(await patchSync({ road_enabled: on }, on ? 'On-the-road profile on.' : 'On-the-road profile off.'))) {
+      e.currentTarget.checked = !on;
+    }
+  }
+
+  function onRoadType(t, e) {
+    sync.road_types = e.currentTarget.checked
+      ? [...sync.road_types, t]
+      : sync.road_types.filter((x) => x !== t);
+  }
+
+  const saveRoadTypes = () => patchSync({ road_types: sync.road_types }, 'On-the-road data saved.');
+
+  const saveHome = () =>
+    patchSync({ home_networks: homeText.split('\n').map((x) => x.trim()).filter(Boolean) }, 'Home networks saved.');
+
+  function addHome(ssid) {
+    const list = homeText.split('\n').map((x) => x.trim()).filter(Boolean);
+    if (!list.includes(ssid)) list.push(ssid);
+    homeText = list.join('\n');
+    saveHome();
+  }
+
+  function ago(secs) {
+    const d = Math.max(0, Math.round(Date.now() / 1000 - secs));
+    if (d < 90) return `${d} s ago`;
+    if (d < 5400) return `${Math.round(d / 60)} min ago`;
+    return `${Math.round(d / 3600)} h ago`;
   }
 
   async function saveInterval() {
@@ -350,6 +401,51 @@
           <button disabled={busy} onclick={saveTypes}>Save default data</button>
         </div>
 
+        <h4>On the road (phone hotspot)</h4>
+        <p class="muted small">
+          Sync only a small set of files while the device is away from home, so live syncing
+          over a phone's hotspot doesn't pull video over mobile data. It counts as away when
+          the device reports a metered connection, or, if you list home Wi-Fi networks below,
+          whenever it's on any other network or no Wi-Fi at all. Skipped files stay on the
+          device and sync once it's home. <strong>Pull full-res</strong> still pulls
+          everything when you ask for it.
+        </p>
+        <label class="toggle">
+          <input type="checkbox" checked={sync.road_enabled} disabled={busy} onchange={toggleRoad} />
+          <span>{sync.road_enabled ? 'Use the on-the-road profile when away' : 'Off — every network syncs the default data'}</span>
+        </label>
+        {#each Object.entries(sync.networks || {}) as [dongle, n]}
+          <p class="small netnow">
+            Device {dongle.slice(0, 6)}… is on
+            {#if n.ssid}Wi-Fi <strong>{n.ssid}</strong>{:else}no Wi-Fi{/if}{n.metered ? ' (metered)' : ''}
+            — <strong>{n.road ? 'on-the-road' : 'home'}</strong> profile, checked {ago(n.at)}.
+            {#if n.ssid && !sync.home_networks.includes(n.ssid)}
+              <button class="link" disabled={busy} onclick={() => addHome(n.ssid)}>Add “{n.ssid}” as home</button>
+            {/if}
+          </p>
+        {/each}
+        {#if sync.road_enabled}
+          <p class="muted small">On the road, also sync (the driving log always syncs; the raw log is about 1 GB per hour of driving):</p>
+          <div class="checks">
+            {#each sync.all_types as t}
+              <label class="toggle">
+                <input type="checkbox" checked={sync.road_types.includes(t)} disabled={busy}
+                  onchange={(e) => onRoadType(t, e)} />
+                <span>{TYPE_LABELS[t] ?? t}</span>
+              </label>
+            {/each}
+          </div>
+          <div class="actions">
+            <button disabled={busy} onclick={saveRoadTypes}>Save on-the-road data</button>
+          </div>
+          <label>Home Wi-Fi networks, one per line (leave empty to go by the metered flag alone)
+            <textarea rows="3" bind:value={homeText} disabled={busy} placeholder="e.g. MyHomeWiFi"></textarea>
+          </label>
+          <div class="actions">
+            <button disabled={busy} onclick={saveHome}>Save home networks</button>
+          </div>
+        {/if}
+
         <h4>Reclaim device storage</h4>
         <p class="muted small">
           After a file is safely pulled and stored here, delete the device's copy to free its
@@ -597,4 +693,7 @@
   .stat { font-size: 16px; }
   .small { font-size: 12px; }
   .ok { color: #3fb950; }
+  .netnow { margin: 10px 0 4px; }
+  button.link { background: none; border: none; padding: 0; color: var(--accent, #58a6ff); cursor: pointer; font-size: 12px; text-decoration: underline; }
+  textarea { font: inherit; font-size: 13px; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; resize: vertical; }
 </style>
