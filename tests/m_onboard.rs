@@ -38,6 +38,8 @@ async fn onboard_script_is_templated_and_public() {
     assert!(s.contains("TS_LOGIN=\"https://headscale.example.com\""), "login server baked in");
     assert!(!s.contains("__HC_TS_LOGIN__") && !s.contains("__HC_TS_VERSION__"), "ts placeholders substituted");
     assert!(!s.contains("tskey-"), "no authkey baked into the public script");
+    // Post-reflash restore option: redeems a code at /v1/restore/<code>.
+    assert!(s.contains("--restore") && s.contains("/v1/restore/$RESTORE_CODE"), "restore option present");
 
     // The command-builder defaults endpoint requires a logged-in user.
     let resp = app

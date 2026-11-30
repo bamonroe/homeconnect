@@ -1,6 +1,8 @@
 //! Device settings backups (see `crate::device_backup`). Owner- or admin-only.
 
 use axum::extract::{Path, State};
+use axum::http::header;
+use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,6 +24,7 @@ pub async fn list(
     Ok(Json(json!({
         "online": online,
         "backups": device_backup::list(&state, &dongle).await?,
+        "restore_code": device_backup::latest_code(&state, &dongle).await?,
     })))
 }
 
@@ -94,4 +97,29 @@ pub async fn restore(
     let report = device_backup::restore(&state, &dongle, &device.last_addr, id, req.reboot).await?;
     tracing::info!(user = %user.username, %dongle, id, "device backup restore");
     Ok(Json(report))
+}
+
+/// POST /v1/devices/:dongle/backups/:id/restore-code — a one-time code (24 h)
+/// and the onboarding command that restores this backup onto a reflashed comma.
+pub async fn restore_code(
+    State(state): State<AppState>,
+    Path((dongle, id)): Path<(String, i64)>,
+    AuthUser(user): AuthUser,
+) -> AppResult<Json<Value>> {
+    can_manage_device(&state, &user, &dongle).await?;
+    let (code, expires_at) = device_backup::issue_code(&state, &dongle, id).await?;
+    tracing::info!(user = %user.username, %dongle, id, "restore code issued");
+    let command = format!(
+        "curl -fsSL {}/onboard.sh | bash -s -- --restore {code} --reboot",
+        state.config.public_url
+    );
+    Ok(Json(json!({ "code": code, "expires_at": expires_at, "command": command })))
+}
+
+/// GET /v1/restore/:code — public; the code is the credential. Returns the
+/// backup's tailscale files for `onboard.sh --restore` and arms the settings
+/// restore for the device's next connect.
+pub async fn redeem(State(state): State<AppState>, Path(code): Path<String>) -> AppResult<impl IntoResponse> {
+    let body = device_backup::bundle(&state, &code).await?;
+    Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], body))
 }

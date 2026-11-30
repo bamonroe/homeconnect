@@ -105,6 +105,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices/{dongle_id}/backups", get(api::device_backup::list).post(api::device_backup::create))
         .route("/v1/devices/{dongle_id}/backups/{id}", get(api::device_backup::detail).delete(api::device_backup::delete))
         .route("/v1/devices/{dongle_id}/backups/{id}/restore", post(api::device_backup::restore))
+        .route("/v1/devices/{dongle_id}/backups/{id}/restore-code", post(api::device_backup::restore_code))
+        .route("/v1/restore/{code}", get(api::device_backup::redeem))
         .route("/v1/sync/queue", get(api::devsync::queue_stats))
         .route("/v1/movies/queue", get(api::v1::movie_queue))
         .route("/v1/route/{fullname}/sync", get(api::devsync::get_route_sync).post(api::devsync::set_route_sync))

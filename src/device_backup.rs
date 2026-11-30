@@ -582,11 +582,133 @@ async fn finish_reboot(state: &AppState, addr: &str, reboot: bool) {
     }
 }
 
-/// On athena connect: back up if the last check is over an hour old.
+// ── After a reflash: restore codes ───────────────────────────────────────────
+
+/// How long a restore code can be redeemed, and how long after redeeming the
+/// settings restore keeps waiting for the device to reconnect.
+const CODE_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+const APPLY_WINDOW_MS: i64 = 2 * 24 * 60 * 60 * 1000;
+
+/// Issue a one-time code for restoring backup `id` onto a freshly flashed device.
+pub async fn issue_code(state: &AppState, dongle: &str, id: i64) -> AppResult<(String, i64)> {
+    load(state, dongle, id).await?;
+    let code = uuid::Uuid::new_v4().simple().to_string();
+    let now = now_millis();
+    sqlx::query(
+        "INSERT INTO restore_codes (code, dongle_id, backup_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&code)
+    .bind(dongle)
+    .bind(id)
+    .bind(now)
+    .bind(now + CODE_TTL_MS)
+    .execute(&state.pool)
+    .await?;
+    Ok((code, now + CODE_TTL_MS))
+}
+
+/// Redeem a code (from `onboard.sh --restore`): the tailscale files to put back,
+/// as `V name value` / `F path base64` lines. Marks the code fetched, which arms
+/// the settings restore for the device's next connect.
+pub async fn bundle(state: &AppState, code: &str) -> AppResult<String> {
+    let row: Option<(String, i64)> = sqlx::query_as(
+        "SELECT dongle_id, backup_id FROM restore_codes WHERE code = ? AND expires_at > ? AND applied_at IS NULL",
+    )
+    .bind(code)
+    .bind(now_millis())
+    .fetch_optional(&state.pool)
+    .await?;
+    let (dongle, id) = row.ok_or_else(|| AppError::NotFound("unknown or expired restore code".into()))?;
+    let (_, snap) = load(state, &dongle, id).await?;
+    sqlx::query("UPDATE restore_codes SET fetched_at = ? WHERE code = ?")
+        .bind(now_millis())
+        .bind(code)
+        .execute(&state.pool)
+        .await?;
+    tracing::info!(dongle, id, "restore code redeemed");
+    Ok(render_bundle(&snap))
+}
+
+fn render_bundle(snap: &Snapshot) -> String {
+    let mut out = String::new();
+    if let Some(v) = snap.meta.get("ts_version") {
+        out.push_str(&format!("V\tts_version\t{v}\n"));
+    }
+    for (path, b64) in &snap.files {
+        if path == TS_STATE || path == "/data/tailscale/up.sh" {
+            out.push_str(&format!("F\t{path}\t{b64}\n"));
+        }
+    }
+    out
+}
+
+/// The newest restore code for a device, for the UI.
+pub async fn latest_code(state: &AppState, dongle: &str) -> AppResult<Value> {
+    let row: Option<(i64, i64, i64, Option<i64>, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT backup_id, created_at, expires_at, fetched_at, applied_at, report FROM restore_codes \
+         WHERE dongle_id = ? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(dongle)
+    .fetch_optional(&state.pool)
+    .await?;
+    Ok(match row {
+        None => Value::Null,
+        Some((backup_id, created_at, expires_at, fetched_at, applied_at, report)) => json!({
+            "backup_id": backup_id,
+            "created_at": created_at,
+            "expires_at": expires_at,
+            "fetched_at": fetched_at,
+            "applied_at": applied_at,
+            "report": report.and_then(|r| serde_json::from_str::<Value>(&r).ok()),
+        }),
+    })
+}
+
+/// A redeemed code whose settings restore hasn't run yet.
+async fn pending_code(state: &AppState, dongle: &str) -> Option<(String, i64)> {
+    sqlx::query_as(
+        "SELECT code, backup_id FROM restore_codes WHERE dongle_id = ? AND fetched_at IS NOT NULL \
+         AND applied_at IS NULL AND fetched_at > ? ORDER BY fetched_at DESC LIMIT 1",
+    )
+    .bind(dongle)
+    .bind(now_millis() - APPLY_WINDOW_MS)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The reflashed device is back: restore the settings + model and reboot. The
+/// device may still be starting up (no `IsOffroad` yet), so retry for a while.
+async fn apply_pending(state: &AppState, dongle: &str, addr: &str, code: &str, id: i64) {
+    for attempt in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        match restore(state, dongle, addr, id, true).await {
+            Ok(report) => {
+                let _ = sqlx::query("UPDATE restore_codes SET applied_at = ?, report = ? WHERE code = ?")
+                    .bind(now_millis())
+                    .bind(report.to_string())
+                    .bind(code)
+                    .execute(&state.pool)
+                    .await;
+                tracing::info!(dongle, id, "post-reflash restore applied");
+                return;
+            }
+            Err(e) => tracing::warn!(dongle, id, attempt, "post-reflash restore: {e}"),
+        }
+    }
+}
+
+/// On athena connect: finish a post-reflash restore if one is armed, else back
+/// up if the last check is over an hour old.
 pub async fn on_connect(state: &AppState, dongle: &str) {
     let Ok(Some(d)) = crate::access::load_device(state, dongle).await else { return };
     if d.last_addr.is_empty() {
         return;
+    }
+    if let Some((code, id)) = pending_code(state, dongle).await {
+        // Not backing up first: the fresh install's defaults aren't worth a row.
+        return apply_pending(state, dongle, &d.last_addr, &code, id).await;
     }
     let last: Option<i64> =
         sqlx::query_scalar("SELECT MAX(checked_at) FROM device_backups WHERE dongle_id = ?")
@@ -695,5 +817,19 @@ mod tests {
         assert_eq!(find_model(&cat, &want("RENAMED", "Smoked Cheddar Model (November 24, 2026)")), Some(80));
         assert_eq!(find_model(&cat, &want("NOPE", "Nope")), None);
         assert!(catalog_empty(&json!({"available": []})) && catalog_empty(&Value::Null));
+    }
+    #[test]
+    fn bundle_only_carries_tailscale() {
+        let mut s = Snapshot::default();
+        s.meta.insert("ts_version".into(), "1.98.4".into());
+        s.files.insert(TS_STATE.into(), b64("state"));
+        s.files.insert("/data/tailscale/up.sh".into(), b64("up"));
+        s.files.insert("/data/continue.sh".into(), b64("cont"));
+        s.params.insert("SecOCKey".into(), b64("secret"));
+        let out = render_bundle(&s);
+        assert!(out.contains("V\tts_version\t1.98.4\n"));
+        assert!(out.contains(&format!("F\t{TS_STATE}\t{}\n", b64("state"))));
+        assert!(out.contains("/data/tailscale/up.sh"));
+        assert!(!out.contains("continue.sh") && !out.contains(&b64("secret")));
     }
 }
