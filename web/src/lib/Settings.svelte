@@ -77,6 +77,17 @@
     }
   }
 
+  // Pull order: move a type up/down (saved at once, and applied to what's queued).
+  function moveType(i, d) {
+    const order = [...sync.priority];
+    const j = i + d;
+    if (j < 0 || j >= order.length) return;
+    [order[i], order[j]] = [order[j], order[i]];
+    patchSync({ priority: order }, 'Sync order saved.');
+  }
+  const setByDrive = (on) =>
+    patchSync({ by_drive: on }, on ? 'Syncing drive by drive.' : 'Syncing type by type.');
+
   // On-the-road profile: a smaller set of files over a phone hotspot.
   let homeText = $state('');
   let hotText = $state('');
@@ -404,6 +415,32 @@
           <button disabled={busy} onclick={saveTypes}>Save default data</button>
         </div>
 
+        <h4>Sync order</h4>
+        <p class="muted small">
+          Which files are pulled first when there's a backlog. Changes apply straight away,
+          including to what's already queued.
+        </p>
+        <label class="toggle">
+          <input type="radio" name="sync-order" checked={!sync.by_drive} disabled={busy}
+            onchange={() => setByDrive(false)} />
+          <span>Type by type — all of the first type, across every drive, before the next (newest drive first)</span>
+        </label>
+        <label class="toggle">
+          <input type="radio" name="sync-order" checked={sync.by_drive} disabled={busy}
+            onchange={() => setByDrive(true)} />
+          <span>Drive by drive — finish the newest drive before starting the next, in this type order</span>
+        </label>
+        <ol class="order">
+          {#each sync.priority as t, i}
+            <li>
+              <span>{TYPE_LABELS[t] ?? t}</span>
+              <button class="mini" disabled={busy || i === 0} onclick={() => moveType(i, -1)} aria-label="Move {t} up">↑</button>
+              <button class="mini" disabled={busy || i === sync.priority.length - 1} onclick={() => moveType(i, 1)} aria-label="Move {t} down">↓</button>
+            </li>
+          {/each}
+        </ol>
+        <p class="muted small">Only types that are being synced are pulled; the rest of the list just sets their place.</p>
+
         <h4>On the road (phone hotspot)</h4>
         <p class="muted small">
           Sync only a small set of files while the device is on mobile data, so live syncing
@@ -701,6 +738,10 @@
   .small { font-size: 12px; }
   .ok { color: #3fb950; }
   .netnow { margin: 10px 0 4px; }
+  ol.order { margin: 8px 0; padding-left: 22px; max-width: 360px; }
+  ol.order li { margin: 3px 0; }
+  ol.order li span { display: inline-block; min-width: 190px; }
+  button.mini { padding: 0 8px; font-size: 13px; line-height: 1.6; }
   button.link { background: none; border: none; padding: 0; color: var(--accent, #58a6ff); cursor: pointer; font-size: 12px; text-decoration: underline; }
   textarea { font: inherit; font-size: 13px; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; resize: vertical; }
 </style>
