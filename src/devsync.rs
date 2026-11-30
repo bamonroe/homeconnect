@@ -516,10 +516,13 @@ pub async fn scan(state: &AppState, device: &Device, opts: SyncOpts) -> AppResul
     }
 
     // One round-trip: the device's network (for the on-the-road profile), then
-    // every segment file on it.
+    // every segment file on it. AGNOS 20 dropped `iwgetid`, so fall back to
+    // NetworkManager's cached scan (`--rescan no`: no new scan, ~0.2 s); its terse
+    // output escapes `:` in SSIDs as `\:`.
     let cmd = format!(
         "printf 'HC_METERED=%s\\n' \"$(cat /data/params/d/NetworkMetered 2>/dev/null)\"; \
-         printf 'HC_SSID=%s\\n' \"$(iwgetid -r 2>/dev/null)\"; \
+         printf 'HC_SSID=%s\\n' \"$(iwgetid -r 2>/dev/null || nmcli -t -f active,ssid dev wifi list --rescan no 2>/dev/null \
+           | sed -n 's/^yes://p' | head -1 | sed 's/\\\\:/:/g')\"; \
          find {REALDATA_DIR} -maxdepth 2 -type f 2>/dev/null"
     );
     let listing = device_ssh::run(state, &addr, &cmd).await?;
