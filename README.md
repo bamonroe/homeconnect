@@ -80,6 +80,10 @@ transcoding, plus log **retention**) than the fleet-oriented stacks.
   minutes) to hide trivial/junk drives from the list and Stats; nothing is deleted.
 - **Easy onboarding** — a served `onboard.sh` repoints a device in one command;
   unpaired devices are then claimed with a click.
+- **Device backups** — the comma's sunnypilot settings, driving model and
+  homeconnect setup are backed up automatically; restore them after an update, or
+  onto a reflashed comma with one onboarding command
+  ([docs/upgrade-reflash.md](docs/upgrade-reflash.md)).
 
 ## Architecture
 
@@ -151,6 +155,11 @@ ssh comma@<device-ip> 'curl -fsSL http://hc.bam/onboard.sh | bash -s -- --tailsc
 
 The authkey is only used to register; it is never stored on the device or baked
 into the (publicly served) script.
+
+After a **reflash**, `--restore <code>` (from Device → Backups → After a reflash…)
+puts a backup back instead: the comma rejoins the tailnet as the same node, and
+its settings and driving model are restored once it reconnects. See
+[docs/upgrade-reflash.md](docs/upgrade-reflash.md).
 
 ## Configuration
 
