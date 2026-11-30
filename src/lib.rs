@@ -10,6 +10,7 @@ pub mod auth;
 pub mod cereal;
 pub mod config;
 pub mod db;
+pub mod device_backup;
 pub mod device_params;
 pub mod device_update;
 pub mod device_ssh;
@@ -101,6 +102,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices/{dongle_id}/params", get(api::device_params::get_params).post(api::device_params::set_param))
         .route("/v1/devices/{dongle_id}/update", get(api::device_update::get_update).post(api::device_update::post_update))
         .route("/v1/devices/{dongle_id}/model", get(api::device_params::get_model).post(api::device_params::set_model))
+        .route("/v1/devices/{dongle_id}/backups", get(api::device_backup::list).post(api::device_backup::create))
+        .route("/v1/devices/{dongle_id}/backups/{id}", get(api::device_backup::detail).delete(api::device_backup::delete))
         .route("/v1/sync/queue", get(api::devsync::queue_stats))
         .route("/v1/movies/queue", get(api::v1::movie_queue))
         .route("/v1/route/{fullname}/sync", get(api::devsync::get_route_sync).post(api::devsync::set_route_sync))

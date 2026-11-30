@@ -109,6 +109,13 @@ async fn handle_socket(socket: WebSocket, dongle_id: String, state: AppState) {
         let dg = dongle_id.clone();
         tokio::spawn(async move { crate::device_params::on_connect(&st, &dg).await });
     }
+    // Snapshot the device's settings + homeconnect setup (hourly at most, only
+    // stored when something changed).
+    {
+        let st = state.clone();
+        let dg = dongle_id.clone();
+        tokio::spawn(async move { crate::device_backup::on_connect(&st, &dg).await });
+    }
 
     let (mut sender, mut receiver) = {
         use futures_util::StreamExt;

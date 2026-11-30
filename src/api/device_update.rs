@@ -54,6 +54,10 @@ pub async fn post_update(
         return Err(AppError::BadRequest("device must be online to update it".into()));
     }
     let addr = &device.last_addr;
+    // Keep a settings backup from just before the software changes.
+    if matches!(req.action.as_str(), "install" | "branch") {
+        crate::device_backup::backup_before(&state, &dongle, addr, "pre-update").await;
+    }
     match req.action.as_str() {
         "check" => device_update::check(&state, addr).await?,
         "download" => device_update::download(&state, addr).await?,
