@@ -10,7 +10,7 @@
 //! register it (from the on-disk blob, no re-pull). Default (background) tier =
 //! `qlog` + `qcamera`; full-res cameras + `rlog` are pulled on demand per route.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::device_ssh;
@@ -332,11 +332,19 @@ pub async fn scan(state: &AppState, device: &Device, opts: SyncOpts) -> AppResul
         HashMap::new()
     };
 
+    // Segments still being recorded: pulling one would store a truncated file
+    // for good (blobs are write-once), and autoprune would then delete the file
+    // loggerd is still writing.
+    let locked = locked_segments(&listing);
+
     let mut items: Vec<QueueItem> = Vec::new();
     for line in listing.lines() {
         let Some((ts, seg, file)) = parse_remote_path(line.trim()) else {
             continue;
         };
+        if locked.contains(&(ts.clone(), seg)) {
+            continue;
+        }
         if let Some(route) = &opts.route {
             if &ts != route {
                 continue;
@@ -551,6 +559,19 @@ async fn maybe_prune(state: &AppState, addr: &str, dongle: &str, ts: &str, seg: 
     }
 }
 
+/// Segments the device is still recording. loggerd creates `rlog.lock` in a
+/// segment's directory when it opens the segment and removes it when it rotates
+/// to the next one or the drive ends (openpilot's own uploader skips any
+/// directory holding a `.lock` file for the same reason).
+fn locked_segments(listing: &str) -> HashSet<(String, i64)> {
+    listing
+        .lines()
+        .filter_map(|l| parse_remote_path(l.trim()))
+        .filter(|(_, _, file)| file.ends_with(".lock"))
+        .map(|(ts, seg, _)| (ts, seg))
+        .collect()
+}
+
 /// Map a filename to its optional data-type token (`None` for qlog/unknown).
 fn file_type(file: &str) -> Option<&'static str> {
     OPTIONAL_TYPES.iter().copied().find(|t| file.contains(t))
@@ -579,6 +600,17 @@ mod tests {
             parse_remote_path("/data/media/0/realdata/00000009--f3d1ef15b7--12/qlog.zst"),
             Some(("00000009--f3d1ef15b7".into(), 12, "qlog.zst".into()))
         );
+    }
+
+    #[test]
+    fn skips_segments_still_recording() {
+        let listing = "/data/media/0/realdata/0000022d--aa--0/qlog.zst\n\
+                       /data/media/0/realdata/0000022d--aa--1/rlog.lock\n\
+                       /data/media/0/realdata/0000022d--aa--1/qlog.zst\n";
+        let locked = locked_segments(listing);
+        assert!(locked.contains(&("0000022d--aa".to_string(), 1)));
+        assert!(!locked.contains(&("0000022d--aa".to_string(), 0)));
+        assert_eq!(locked.len(), 1);
     }
 
     #[test]

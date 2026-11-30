@@ -233,6 +233,13 @@ macros).
   name is *already* `{ts}--{seg}`, so `devsync` reuses the on-disk route id verbatim
   as the `timestamp` and the pulled files slot into the same `routes`/`segments`
   rows an HTTP upload would create — no separate naming scheme.
+- **Never pull a segment that's still recording.** loggerd keeps an `rlog.lock`
+  in the segment directory until it rotates to the next segment (openpilot's own
+  uploader skips any directory holding a `.lock`), and `scan` does the same.
+  Pulling one early stores a truncated file for good (blobs are write-once) and
+  autoprune would `rm` the file loggerd is still writing. This matters whenever
+  the device is online while driving (pulling out of the driveway on home Wi-Fi,
+  or a phone hotspot).
 - **`ingest::ingest_segment_file`** is the single ingest core shared by the HTTP
   upload handler and `devsync`. `store` 403-guards an existing blob, so re-pulls are
   idempotent (devsync also pre-checks `blobs.exists` in its diff).
