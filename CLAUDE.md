@@ -252,7 +252,7 @@ They use synthetic ES256 devices (openssl) and synthetic/real cereal qlogs:
 `m4_spa`, `m5_transcode`, `m6_retention`, `m7_devsync` (shared ingest core +
 idempotency; `devsync.rs` also has inline unit tests for the realdata path parser
 and tier filter), `m_pairing`, `m_onboard`, `m_manage` (zip download + delete),
-`m_transcode_device`, `m10_follow` (radarState lead → telemetry, following
+`m_transcode_device`, `m_sync_road` (on-the-road profile settings round trip), `m10_follow` (radarState lead → telemetry, following
 stats, stale-lead drop, speed floor), `m9_ev` (EV decode, energy totals in either rlog/qlog
 order, non-IONIQ gating), `m_subs` (subtitle status/serve/delete + public-share
 access; `subs.rs` has inline unit tests for the VTT parse/shift/render round trip).
@@ -310,6 +310,20 @@ Run the full suite before deploying.
   Edit it in Manage data → "Auto-sync for this drive" (`GET/POST /v1/route/{fullname}/sync`). The device's `continue.sh` still exports
   `API_HOST` etc. for athena/registration — only the *uploader* is bypassed. An
   in-flight guard in `ConnectionManager` keeps the two triggers from overlapping.
+  **On-the-road profile** (for live sync over a phone hotspot): `scan` prefixes
+  its `find` with `HC_METERED=` (the device's `NetworkMetered` param, which
+  hardwared writes from `deviceState.networkMetered`; NetworkManager only guesses
+  it, from the Android hotspot DHCP hint) and `HC_SSID=` (`iwgetid -r`), so
+  detection costs no extra round trip. With `sync_road` on, `is_road` is true
+  when metered, or when `sync_home_networks` (JSON array, SSIDs may hold commas)
+  is non-empty and the SSID isn't in it; an empty SSID (modem, no answer) counts
+  as away. Then the default types are `sync_road_types` (empty = qlog only) and
+  each per-route override is intersected with them; a forced pull (`Pull
+  full-res`) is unaffected. The tailnet address can't tell home from away (it's
+  the same IP). `networks_seen()` (in-memory, since start) feeds the Settings
+  panel via `/v1/admin/sync`. Data per minute of driving: qlog 0.55 MB, rlog
+  15.7 MB, qcamera 2.7 MB, each `.hevc` 37.5 MB. The stock uploader still runs and
+  sends qlogs (plus qcamera when the network isn't metered) to comma.
 - **Device settings** (`device_params`): Settings → Device reads/writes a curated
   allowlist of openpilot params (`RecordFront`, `ExperimentalMode`,
   `LongitudinalPersonality`, …) over SSH — athena has no `setParam`. Params are
