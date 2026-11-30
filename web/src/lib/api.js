@@ -143,6 +143,13 @@ export const api = {
   // openpilot software updates on the device (car must be off)
   deviceUpdate: (dongle) => req('GET', `/v1/devices/${dongle}/update`),
   deviceUpdateAction: (dongle, body) => req('POST', `/v1/devices/${dongle}/update`, body),
+  // settings backups of the device (sunnypilot settings, model, homeconnect setup)
+  deviceBackups: (dongle) => req('GET', `/v1/devices/${dongle}/backups`),
+  backupNow: (dongle) => req('POST', `/v1/devices/${dongle}/backups`),
+  deviceBackup: (dongle, id) => req('GET', `/v1/devices/${dongle}/backups/${id}`),
+  deleteBackup: (dongle, id) => req('DELETE', `/v1/devices/${dongle}/backups/${id}`),
+  restoreBackup: (dongle, id, body) => req('POST', `/v1/devices/${dongle}/backups/${id}/restore`, body),
+  restoreCode: (dongle, id) => req('POST', `/v1/devices/${dongle}/backups/${id}/restore-code`),
   // admin: automatic-sync on/off toggle + loop interval
   syncSettings: () => req('GET', '/v1/admin/sync'),
   setSync: (patch) => req('POST', '/v1/admin/sync', patch),

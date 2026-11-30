@@ -1,5 +1,6 @@
 <script>
   import { api } from './api.js';
+  import DeviceBackups from './DeviceBackups.svelte';
 
   let devices = $state([]);
   let dev = $state(null); // selected dongle
@@ -302,6 +303,8 @@
         {/if}
       </div>
     {/if}
+
+    <DeviceBackups dongle={dev} />
 
     {#each groups as g}
       <div class="card">
