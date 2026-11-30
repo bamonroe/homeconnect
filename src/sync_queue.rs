@@ -4,7 +4,8 @@
 //! (pulling tens of MB over scp) from the request that asked for it, so the UI
 //! never blocks — and lets the header show how much is queued.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,10 +24,46 @@ pub struct QueueItem {
 
 #[derive(Default)]
 struct Inner {
-    pending: VecDeque<QueueItem>,
+    pending: Vec<QueueItem>,
     pending_keys: HashSet<String>,
     /// key -> (route ts, file), for the items currently being processed.
     active: HashMap<String, (String, String)>,
+    /// Which pending item goes next (see `Policy`).
+    policy: Policy,
+}
+
+/// The order the queue hands out work. `types` ranks data types (`qlog`,
+/// `qcamera`, ...), most wanted first; a type not listed goes last. By type
+/// (the default), every file of the first type goes before any of the second,
+/// newest drive first within a type. `by_drive` instead finishes one drive
+/// (newest first) before starting the next, using the type rank within it.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Policy {
+    pub types: Vec<String>,
+    pub by_drive: bool,
+}
+
+/// The data type of a segment file (`qlog`, `qcamera`, `fcamera`, ...).
+fn type_of(file: &str) -> &str {
+    file.split('.').next().unwrap_or(file)
+}
+
+impl Policy {
+    fn rank(&self, file: &str) -> usize {
+        let t = type_of(file);
+        self.types.iter().position(|x| x == t).unwrap_or(self.types.len())
+    }
+
+    /// Smaller sorts first. Route names (`{counter:08x}--{random}`) sort in
+    /// recording order, so `Reverse(ts)` is newest first.
+    fn key<'a>(&self, it: &'a QueueItem) -> (usize, Reverse<&'a str>, i64, usize) {
+        let rank = self.rank(&it.file);
+        if self.by_drive {
+            (0, Reverse(it.ts.as_str()), it.seg, rank)
+        } else {
+            (rank, Reverse(it.ts.as_str()), it.seg, 0)
+        }
+    }
 }
 
 /// Cloneable handle to the shared queue.
@@ -48,7 +85,7 @@ impl SyncQueue {
                     continue;
                 }
                 s.pending_keys.insert(it.key.clone());
-                s.pending.push_back(it);
+                s.pending.push(it);
                 added += 1;
             }
         }
@@ -64,7 +101,13 @@ impl SyncQueue {
         loop {
             {
                 let mut s = self.inner.lock().await;
-                if let Some(it) = s.pending.pop_front() {
+                let best = s
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, it)| s.policy.key(it))
+                    .map(|(i, _)| i);
+                if let Some(it) = best.map(|i| s.pending.swap_remove(i)) {
                     s.pending_keys.remove(&it.key);
                     s.active.insert(it.key.clone(), (it.ts.clone(), it.file.clone()));
                     return it;
@@ -72,6 +115,18 @@ impl SyncQueue {
             }
             let _ = tokio::time::timeout(Duration::from_secs(1), self.notify.notified()).await;
         }
+    }
+
+    /// Change the order work is handed out in; applies to what's already queued.
+    pub async fn set_policy(&self, policy: Policy) {
+        self.inner.lock().await.policy = policy;
+    }
+
+    /// Is any file of this type (`qcamera`, ...) still queued or in flight?
+    pub async fn has_type(&self, ty: &str) -> bool {
+        let s = self.inner.lock().await;
+        s.pending.iter().any(|it| type_of(&it.file) == ty)
+            || s.active.values().any(|(_, f)| type_of(f) == ty)
     }
 
     /// Mark an item done (success or failure).
@@ -93,14 +148,16 @@ impl SyncQueue {
     }
 
     /// The queue contents for the detail page: `(ts, file, in_flight)`, in-flight
-    /// items first.
+    /// items first, then pending in the order they'll be pulled.
     pub async fn detail(&self) -> Vec<(String, String, bool)> {
         let s = self.inner.lock().await;
         let mut out: Vec<(String, String, bool)> = Vec::new();
         for (ts, file) in s.active.values() {
             out.push((ts.clone(), file.clone(), true));
         }
-        for it in &s.pending {
+        let mut pending: Vec<&QueueItem> = s.pending.iter().collect();
+        pending.sort_by_key(|it| s.policy.key(it));
+        for it in pending {
             out.push((it.ts.clone(), it.file.clone(), false));
         }
         out
@@ -137,5 +194,80 @@ mod tests {
         assert_eq!(q.stats().await.1, 3);
         q.done(&it.key).await;
         assert_eq!(q.stats().await.1, 2);
+    }
+
+    fn seg(ts: &str, seg: i64, file: &str) -> QueueItem {
+        QueueItem { seg, key: format!("{ts}-{seg}-{file}"), ..item(ts, file) }
+    }
+
+    async fn drain(q: &SyncQueue) -> Vec<String> {
+        let mut out = Vec::new();
+        while q.stats().await.1 > 0 {
+            let it = q.next().await;
+            out.push(format!("{}/{}/{}", it.ts, it.seg, it.file));
+            q.done(&it.key).await;
+        }
+        out
+    }
+
+    fn batch() -> Vec<QueueItem> {
+        vec![
+            seg("00000001--a", 0, "fcamera.hevc"),
+            seg("00000001--a", 0, "qcamera.ts"),
+            seg("00000001--a", 0, "qlog.zst"),
+            seg("00000002--b", 1, "qcamera.ts"),
+            seg("00000002--b", 0, "qcamera.ts"),
+            seg("00000002--b", 0, "qlog.zst"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn by_type_takes_each_type_across_drives_first() {
+        let q = SyncQueue::default();
+        let types = ["qlog", "qcamera", "fcamera"].map(String::from).to_vec();
+        q.set_policy(Policy { types, by_drive: false }).await;
+        q.enqueue(batch()).await;
+        assert_eq!(
+            drain(&q).await,
+            [
+                "00000002--b/0/qlog.zst",
+                "00000001--a/0/qlog.zst",
+                "00000002--b/0/qcamera.ts",
+                "00000002--b/1/qcamera.ts",
+                "00000001--a/0/qcamera.ts",
+                "00000001--a/0/fcamera.hevc",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn by_drive_finishes_the_newest_drive_first() {
+        let q = SyncQueue::default();
+        let types = ["qlog", "qcamera", "fcamera"].map(String::from).to_vec();
+        q.set_policy(Policy { types, by_drive: true }).await;
+        q.enqueue(batch()).await;
+        assert_eq!(
+            drain(&q).await,
+            [
+                "00000002--b/0/qlog.zst",
+                "00000002--b/0/qcamera.ts",
+                "00000002--b/1/qcamera.ts",
+                "00000001--a/0/qlog.zst",
+                "00000001--a/0/qcamera.ts",
+                "00000001--a/0/fcamera.hevc",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn unlisted_types_go_last_and_has_type_tracks_them() {
+        let q = SyncQueue::default();
+        q.set_policy(Policy { types: vec!["fcamera".into()], by_drive: false }).await;
+        q.enqueue(batch()).await;
+        assert!(q.has_type("qcamera").await);
+        let first = q.next().await;
+        assert_eq!(first.file, "fcamera.hevc");
+        q.done(&first.key).await;
+        assert!(!q.has_type("fcamera").await);
     }
 }

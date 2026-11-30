@@ -120,6 +120,8 @@ async fn sync_json(state: &AppState) -> Value {
         "home_networks": crate::devsync::get_home_networks(state).await,
         "hotspot_networks": crate::devsync::get_hotspot_networks(state).await,
         "networks": crate::devsync::networks_seen(),
+        "priority": crate::devsync::get_priority(state).await,
+        "by_drive": crate::devsync::is_by_drive(state).await,
     })
 }
 
@@ -134,6 +136,9 @@ pub struct SyncSettings {
     pub road_types: Option<Vec<String>>,
     pub home_networks: Option<Vec<String>>,
     pub hotspot_networks: Option<Vec<String>>,
+    /// Pull order: data types most wanted first, and/or drive by drive.
+    pub priority: Option<Vec<String>>,
+    pub by_drive: Option<bool>,
 }
 
 /// POST /v1/admin/sync — update the on/off toggle and/or loop interval (runtime;
@@ -175,6 +180,10 @@ pub async fn set_sync(
     if let Some(nets) = &req.hotspot_networks {
         crate::devsync::set_hotspot_networks(&state, nets).await?;
         tracing::info!(user = %user.username, count = nets.len(), "hotspot networks set");
+    }
+    if req.priority.is_some() || req.by_drive.is_some() {
+        crate::devsync::set_priority(&state, req.priority.as_deref(), req.by_drive).await?;
+        tracing::info!(user = %user.username, "sync order set to {:?} by_drive={:?}", req.priority, req.by_drive);
     }
     let mut out = sync_json(&state).await;
     out["ok"] = json!(true);

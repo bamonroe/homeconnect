@@ -44,6 +44,14 @@ const ROAD_TYPES_KEY: &str = "sync_road_types";
 const HOME_NETS_KEY: &str = "sync_home_networks";
 /// settings-table key for the hotspot Wi-Fi names (JSON array of SSIDs).
 const HOTSPOT_NETS_KEY: &str = "sync_hotspot_networks";
+/// settings-table key for the pull order: the data types, most wanted first
+/// (comma list).
+const PRIORITY_KEY: &str = "sync_priority";
+/// settings-table key for pulling drive by drive instead of type by type.
+const BY_DRIVE_KEY: &str = "sync_by_drive";
+/// The default pull order: what makes a drive browsable first (the log, then
+/// the road video with audio), the big full-res cameras last.
+const DEFAULT_PRIORITY: [&str; 6] = ["qlog", "qcamera", "rlog", "fcamera", "ecamera", "dcamera"];
 /// The selectable data types (qlog is always synced — the route needs it — so it
 /// isn't listed here).
 pub const OPTIONAL_TYPES: [&str; 5] = ["qcamera", "fcamera", "dcamera", "ecamera", "rlog"];
@@ -137,6 +145,52 @@ pub async fn get_sync_types(state: &AppState) -> Vec<String> {
 /// Set the default sync types (unknown tokens are dropped; order normalised).
 pub async fn set_sync_types(state: &AppState, types: &[String]) -> AppResult<()> {
     crate::settings::set(state, TYPES_KEY, &clean_types(types).join(",")).await
+}
+
+/// The pull order: every data type (qlog included), most wanted first. A saved
+/// list is cleaned (unknown and duplicate tokens dropped) and any type it
+/// leaves out is appended in the default order.
+pub async fn get_priority(state: &AppState) -> Vec<String> {
+    let saved = crate::settings::get(state, PRIORITY_KEY).await.unwrap_or_default();
+    clean_priority(saved.split(',').map(str::trim))
+}
+
+fn clean_priority<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in tokens.chain(DEFAULT_PRIORITY) {
+        if DEFAULT_PRIORITY.contains(&t) && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// Pull drive by drive (newest first) rather than type by type? Off by default.
+pub async fn is_by_drive(state: &AppState) -> bool {
+    matches!(crate::settings::get(state, BY_DRIVE_KEY).await.as_deref(), Some("1") | Some("true"))
+}
+
+/// Save the pull order and/or the by-drive switch, and apply them to the queue
+/// at once (including what's already queued).
+pub async fn set_priority(state: &AppState, order: Option<&[String]>, by_drive: Option<bool>) -> AppResult<()> {
+    if let Some(order) = order {
+        let clean = clean_priority(order.iter().map(String::as_str));
+        crate::settings::set(state, PRIORITY_KEY, &clean.join(",")).await?;
+    }
+    if let Some(on) = by_drive {
+        crate::settings::set(state, BY_DRIVE_KEY, if on { "1" } else { "0" }).await?;
+    }
+    apply_priority(state).await;
+    Ok(())
+}
+
+/// Load the saved pull order into the queue.
+pub async fn apply_priority(state: &AppState) {
+    let policy = crate::sync_queue::Policy {
+        types: get_priority(state).await,
+        by_drive: is_by_drive(state).await,
+    };
+    state.sync_queue.set_policy(policy).await;
 }
 
 /// Is the on-the-road profile on? Off by default: every network then gets the
@@ -341,18 +395,26 @@ async fn load_route_overrides(
 /// Spawn the pool of background workers that drain the sync queue. Each pulls (or
 /// reconciles from disk) one file at a time; together they bound concurrency.
 pub fn spawn_workers(state: AppState) {
+    {
+        let state = state.clone();
+        tokio::spawn(async move { apply_priority(&state).await });
+    }
     for _ in 0..SYNC_CONCURRENCY {
         let state = state.clone();
         tokio::spawn(async move {
             loop {
                 let item = state.sync_queue.next().await;
                 let key = item.key.clone();
+                let ty = item.file.split('.').next().unwrap_or_default().to_string();
                 process_item(&state, item).await;
                 state.sync_queue.done(&key).await;
-                // If that drained the queue, a drive just finished syncing — kick
-                // the movie builder now instead of waiting for its next interval.
+                // If that drained the queue, or finished the last file of a
+                // camera (pulling type by type, the road video is all in while
+                // the full-res cameras are still coming), kick the movie builder
+                // now instead of waiting for its next interval.
                 let (_, files) = state.sync_queue.stats().await;
-                if files == 0 {
+                let camera_done = ty.ends_with("camera") && !state.sync_queue.has_type(&ty).await;
+                if files == 0 || camera_done {
                     state.movie_queue.request_sweep();
                 }
             }
@@ -805,6 +867,13 @@ mod tests {
         // Home list set: anything not on it is the road.
         assert!(!is_road(true, false, "conch", &home, &[]));
         assert!(is_road(true, false, "Parents", &home, &[]));
+    }
+
+    #[test]
+    fn priority_is_cleaned_and_completed() {
+        let got = clean_priority(["fcamera", "bogus", "qlog", "fcamera", ""].into_iter());
+        assert_eq!(got, ["fcamera", "qlog", "qcamera", "rlog", "ecamera", "dcamera"]);
+        assert_eq!(clean_priority(std::iter::empty()), DEFAULT_PRIORITY);
     }
 
     #[test]
