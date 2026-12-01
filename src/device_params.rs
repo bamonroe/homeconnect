@@ -153,6 +153,8 @@ pub const SPECS: &[Spec] = &[
     dep(b("EnforceTorqueControl", "Steering (MADS)", "Enforce torque control",
         "Force the classic torque-based steering controller instead of the neural-network one. Mutually exclusive with Neural-net lateral control."),
         "NeuralNetworkLateralControl", &["0"]),
+    b("Blendful", "Steering (MADS)", "Blendful (alpha)",
+        "Adds a gentle nudge toward the lane center on top of the driving model's own steering, stronger when the lane lines are clear. Only works with a non-default driving model (pick one under Driving model); with the default model the device ignores it. Needs a sunnypilot build that has the setting."),
     b("BlinkerPauseLateralControl", "Steering (MADS)", "Pause steering on blinker",
         "While your turn signal is on, hand steering back to you so you can change lanes manually, then resume afterward."),
     dep(int_("BlinkerMinLateralControlSpeed", "Steering (MADS)", "Min speed to pause on blinker",
