@@ -1,0 +1,58 @@
+diff --git a/openpilot/system/loggerd/deleter.py b/openpilot/system/loggerd/deleter.py
+index 51bac4e..27f0152 100755
+--- a/openpilot/system/loggerd/deleter.py
++++ b/openpilot/system/loggerd/deleter.py
+@@ -19,6 +19,11 @@ PRESERVE_ATTR_NAME = 'user.preserve'
+ PRESERVE_ATTR_VALUE = b'1'
+ PRESERVE_COUNT = 5
+ 
++# homeconnect patch: logs are the last thing to go. When space runs low, video goes first,
++# oldest segment first: the full-size camera streams, then the small qcamera preview.
++# Whole segment directories (rlog, qlog) are deleted only once no video is left.
++VIDEO_TIERS = (("fcamera.hevc", "ecamera.hevc", "dcamera.hevc"), ("qcamera.ts",))
++
+ 
+ def has_preserve_xattr(d: str) -> bool:
+   return getxattr(os.path.join(Paths.log_root(), d), PRESERVE_ATTR_NAME) == PRESERVE_ATTR_VALUE
+@@ -47,6 +52,30 @@ def get_preserved_segments(dirs_by_creation: list[str]) -> set[str]:
+   return preserved
+ 
+ 
++def delete_oldest_video(dirs_by_creation: list[str], preserved_dirs: set[str]) -> bool:
++  """Delete one segment's video files, oldest unlocked segment first. True if any went."""
++  order = sorted(dirs_by_creation, key=lambda d: (d in DELETE_LAST, d in preserved_dirs))
++  for names in VIDEO_TIERS:
++    for d in order:
++      seg_path = os.path.join(Paths.log_root(), d)
++      try:
++        files = os.listdir(seg_path)
++      except OSError:
++        continue
++      if any(name.endswith(".lock") for name in files):
++        continue
++      victims = [f for f in files if f in names]
++      for f in victims:
++        try:
++          os.remove(os.path.join(seg_path, f))
++        except OSError:
++          cloudlog.exception(f"issue deleting {seg_path}/{f}")
++      if victims:
++        cloudlog.info(f"deleting video {victims} in {seg_path}")
++        return True
++  return False
++
++
+ def deleter_step() -> tuple[bool, str | None]:
+   out_of_bytes = get_available_bytes(default=MIN_BYTES + 1) < MIN_BYTES
+   out_of_percent = get_available_percent(default=MIN_PERCENT + 1) < MIN_PERCENT
+@@ -82,6 +111,10 @@ def deleter_thread(exit_event: threading.Event):
+       dirs = listdir_by_creation(Paths.log_root())
+       preserved_dirs = get_preserved_segments(dirs)
+ 
++      if delete_oldest_video(dirs, preserved_dirs):
++        exit_event.wait(.1)
++        continue
++
+       # remove the earliest directory we can
+       for delete_dir in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved_dirs)):
+         delete_path = os.path.join(Paths.log_root(), delete_dir)
