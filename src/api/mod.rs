@@ -1,5 +1,6 @@
 pub mod device_backup;
 pub mod device_params;
+pub mod device_patch;
 pub mod device_update;
 pub mod devsync;
 pub mod manage;

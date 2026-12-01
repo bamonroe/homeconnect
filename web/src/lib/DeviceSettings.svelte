@@ -25,6 +25,7 @@
     dp = await api.deviceParams(dev);
     loadModel();
     loadUpdate();
+    loadPatches();
   }
 
   // Driving-model selection (sunnypilot). Read live over SSH, so it needs the
@@ -89,6 +90,31 @@
       setTimeout(loadUpdate, 2000);
     } catch (e) { updMsg = e.message; } finally { updBusy = false; }
   }
+
+  // homeconnect's code patches on the device. A software update wipes them, so
+  // the server re-checks on every connect; re-applying is always a manual step.
+  let patches = $state(null); // { online, patches: [...] }
+  let patchBusy = $state(false);
+  let patchMsg = $state('');
+  async function loadPatches() {
+    try { patches = await api.devicePatches(dev); } catch { patches = null; }
+  }
+  async function patchAction(p, action) {
+    const verb = action === 'apply' ? 'Apply' : 'Remove';
+    if (!confirm(`${verb} "${p.title}" on the comma?\n\nThis changes its software and reboots it. Make sure the car is off and nobody is about to drive it.`)) return;
+    patchBusy = true; patchMsg = '';
+    try {
+      const r = await api.devicePatchAction(dev, { name: p.name, action });
+      patches = { ...patches, patches: r.patches };
+      patchMsg = `${action === 'apply' ? 'Applied' : 'Removed'}. The comma is rebooting so it takes effect.`;
+    } catch (e) { patchMsg = e.message; } finally { patchBusy = false; }
+  }
+  const patchLabel = {
+    applied: 'applied',
+    not_applied: 'not applied',
+    conflict: 'no longer fits this software version — needs updating in homeconnect',
+    unknown: 'not checked yet',
+  };
 
   async function pickDevice(d) {
     dev = d; error = '';
@@ -269,6 +295,37 @@
       </div>
     {/if}
 
+    {#if patches?.patches?.length}
+      <div class="card">
+        <h3>Device patches</h3>
+        <p class="muted small">
+          Small changes homeconnect makes to the comma's own software. A software update removes
+          them; homeconnect checks each time the comma connects.
+        </p>
+        {#each patches.patches as p}
+          <div class="patch">
+            <p><b>{p.title}</b> ·
+              <span class={p.state === 'applied' ? 'ok' : 'warn'}>{patchLabel[p.state] || p.state}</span>
+              {#if p.checked_at}<span class="muted small"> · checked {new Date(p.checked_at).toLocaleString()}{p.git_commit ? ` on ${p.git_commit}` : ''}</span>{/if}
+            </p>
+            <p class="muted small">{p.description}</p>
+            {#if patches.online}
+              <div class="modelrow">
+                {#if p.state === 'not_applied'}
+                  <button disabled={patchBusy} onclick={() => patchAction(p, 'apply')}>Apply &amp; reboot</button>
+                {:else if p.state === 'applied'}
+                  <button class="ghost" disabled={patchBusy} onclick={() => patchAction(p, 'revert')}>Remove &amp; reboot</button>
+                {/if}
+              </div>
+            {:else}
+              <p class="muted small">Connect the device to apply or remove it.</p>
+            {/if}
+          </div>
+        {/each}
+        {#if patchMsg}<p class="ok small">{patchMsg}</p>{/if}
+      </div>
+    {/if}
+
     {#if model}
       <div class="card">
         <h3>Driving model</h3>
@@ -364,6 +421,7 @@
   .small { font-size: 12px; }
   .ok { color: #3fb950; }
   .warn { color: #d29922; }
+  .patch + .patch { border-top: 1px solid #30363d; margin-top: 8px; }
   .modelrow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
   .modelrow select { flex: 1; min-width: 200px; }
   .dl { color: var(--accent); }

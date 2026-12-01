@@ -116,6 +116,12 @@ async fn handle_socket(socket: WebSocket, dongle_id: String, state: AppState) {
         let dg = dongle_id.clone();
         tokio::spawn(async move { crate::device_backup::on_connect(&st, &dg).await });
     }
+    // Re-check homeconnect's code patches: a software update wipes them.
+    {
+        let st = state.clone();
+        let dg = dongle_id.clone();
+        tokio::spawn(async move { crate::device_patch::on_connect(&st, &dg).await });
+    }
 
     let (mut sender, mut receiver) = {
         use futures_util::StreamExt;
