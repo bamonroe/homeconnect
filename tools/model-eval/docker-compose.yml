@@ -1,0 +1,16 @@
+# Offline driving-model evaluation. Not part of the homeconnect service:
+# reads the blob store read-only, writes only under this directory.
+name: homeconnect-model-eval
+services:
+  eval:
+    build: .
+    image: homeconnect-model-eval:latest
+    container_name: homeconnect-model-eval
+    command: sleep infinity
+    volumes:
+      - ./:/eval
+      - ./.work/sunnypilot:/sp:ro
+      - /storage/homeconnect:/data:ro
+    environment:
+      - HC_DATA=/data
+      - XDG_CACHE_HOME=/eval/.work/cache
