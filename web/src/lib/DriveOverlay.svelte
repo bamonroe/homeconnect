@@ -4,7 +4,7 @@
   // intrinsics + per-drive rpy, then onto the displayed (object-fit:contain) frame.
   // The camera geometry is fixed, so one saved calibration works for every drive.
   import { speedColor, findNearest } from './format.js';
-  let { frames = [], rpy = [0, 0, 0], curT = 0, calib = null, fisheye = false, nw = 526, nh = 330 } = $props();
+  let { frames = [], rpy = [0, 0, 0], wideRpy = [0, 0, 0], wide = false, curT = 0, calib = null, fisheye = false, nw = 526, nh = 330 } = $props();
   let canvas;
 
   // device_from_calib rotation (Rz(yaw)·Ry(pitch)·Rx(roll)); rpy + saved offsets.
@@ -19,6 +19,13 @@
 
   let frame = $derived(findNearest(frames, curT));
 
+  // 3x3 multiply (a @ b).
+  function mul(a, b) {
+    const o = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) o[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+    return o;
+  }
+
   function draw() {
     const cv = canvas;
     if (!cv) return;
@@ -32,7 +39,13 @@
     // native camera px → displayed px (object-fit: contain against nw×nh).
     const s = Math.min(w / nw, h / nh);
     const ox = (w - nw * s) / 2, oy = (h - nh * s) / 2;
-    const R = rot((rpy[0] || 0) + (c.roll || 0), (rpy[1] || 0) + (c.pitch || 0), (rpy[2] || 0) + (c.yaw || 0));
+    const Rr = rot((rpy[0] || 0) + (c.roll || 0), (rpy[1] || 0) + (c.pitch || 0), (rpy[2] || 0) + (c.yaw || 0));
+    // The model frame is the calibration frame. Road cameras sit on the device
+    // frame (Rr); the wide camera has its own pose relative to the device
+    // (wide_from_device), so its projection is wide_from_device @ device_from_calib.
+    // This is the automatic remap: the same model points land correctly on
+    // qcamera / fcamera / ecamera by selecting the right intrinsics + pose.
+    const R = wide ? mul(rot(wideRpy[0] || 0, wideRpy[1] || 0, wideRpy[2] || 0), Rr) : Rr;
 
     // Project a device/calib-frame point → [displayX, displayY] or null if behind.
     const proj = (x, y, z) => {
@@ -115,7 +128,7 @@
 
   $effect(() => {
     // Redraw on time/calib/frame change. (curT/frame/calib are read in draw.)
-    frame; curT; calib;
+    frame; curT; calib; wide; wideRpy; fisheye; nw; nh;
     draw();
   });
 </script>

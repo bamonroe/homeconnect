@@ -298,6 +298,13 @@ struct ModelArtifact {
     /// liveCalibration rpyCalib (roll, pitch, yaw) for this segment — the camera
     /// mount orientation, applied when projecting onto the road video.
     rpy: [f32; 3],
+    /// liveCalibration wideFromDeviceEuler (roll, pitch, yaw): the wide camera's
+    /// pose relative to the device. Needed to project the model onto ecamera.
+    #[serde(default)]
+    wide_rpy: [f32; 3],
+    /// comma device type ("mici", "tici", …) — selects the camera intrinsics.
+    #[serde(default)]
+    device: String,
     frames: Vec<ModelFrame>,
 }
 
@@ -322,7 +329,7 @@ fn speed_norm(d: crate::cereal::log_capnp::x_y_z_t_data::Reader<'_>, step: usize
 pub fn extract_model(file: &str, raw: &[u8]) -> ModelArtifact {
     match decompress(file, raw) {
         Ok(data) => model_from_data(&data),
-        Err(_) => ModelArtifact { rpy: [0.0; 3], frames: Vec::new() },
+        Err(_) => ModelArtifact { rpy: [0.0; 3], wide_rpy: [0.0; 3], device: String::new(), frames: Vec::new() },
     }
 }
 
@@ -335,6 +342,8 @@ fn model_from_data(data: &[u8]) -> ModelArtifact {
     let mut base: Option<u64> = None;
     let mut frames = Vec::new();
     let mut rpy = [0.0f32; 3];
+    let mut wide_rpy = [0.0f32; 3];
+    let mut device = String::new();
     let mut idx = 0usize;
     while let Ok(reader) = serialize::read_message(&mut cursor, opts) {
         let Ok(ev) = reader.get_root::<event::Reader>() else { continue };
@@ -345,6 +354,17 @@ fn model_from_data(data: &[u8]) -> ModelArtifact {
                 if r.len() >= 3 {
                     rpy = [r.get(0), r.get(1), r.get(2)];
                 }
+            }
+            if let Ok(w) = lc.get_wide_from_device_euler() {
+                if w.len() >= 3 {
+                    wide_rpy = [w.get(0), w.get(1), w.get(2)];
+                }
+            }
+            continue;
+        }
+        if let Ok(event::Which::InitData(Ok(id))) = ev.which() {
+            if let Ok(dt) = id.get_device_type() {
+                device = device_type_name(dt).to_string();
             }
             continue;
         }
@@ -394,7 +414,7 @@ fn model_from_data(data: &[u8]) -> ModelArtifact {
         });
         frames.push(ModelFrame { t, path, speed, lanes, edges, lead });
     }
-    ModelArtifact { rpy, frames }
+    ModelArtifact { rpy, wide_rpy, device, frames }
 }
 
 /// Parse an rlog's modelV2 into a `model.json` artifact (top-down + overlay).

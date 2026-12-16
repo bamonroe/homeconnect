@@ -221,7 +221,7 @@ More can be mined from the qlog data we already collect. Rough priority:
 
 **Flashy / bigger projects**
 - [x] **Top-down model view** — `modelV2` path / lane lines / road edges / lead in a bird's-eye canvas synced to playback (parsed from the rlog → `model.json`).
-- [x] openpilot-style **overlay on the road camera** — the same data drawn *on* the video, via a one-time per-camera calibration (pinhole + equidistant-fisheye intrinsics, saved and reused for every drive).
+- [x] openpilot-style **overlay on the road camera** — the same data drawn *on* the video. Camera intrinsics are picked per device (comma 3X/tici and comma 4/mici) and the wide camera's pose is applied, so the same model points land correctly on whichever camera is shown (Road, Road HD or Wide); the saved per-camera calibration is just an optional nudge.
 - [x] **All-drives heatmap** — every trip's GPS on one map (Stats page).
 
 **EV telemetry (now feasible)**

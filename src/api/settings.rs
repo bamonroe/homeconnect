@@ -328,39 +328,21 @@ pub async fn set_ignore_rules(
     Ok(Json(json!({ "ok": true, "rules": crate::ignore::rules_json(&state).await })))
 }
 
-/// GET /v1/admin/cam-calib — saved road-camera calibration for the model overlay
-/// (effective qcamera intrinsics + small rpy offsets). Defaults if unset.
+/// GET /v1/admin/cam-calib — saved road-camera calibration overrides for the
+/// model overlay. Empty when never saved; the SPA merges these over per-device
+/// defaults (camera intrinsics differ between comma 3X/tici and comma 4/mici).
 pub async fn get_cam_calib(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
 ) -> AppResult<Json<Value>> {
     require_admin(&user)?;
     let v = crate::settings::get(&state, "cam_calib").await;
-    // Per-camera calibration. `h` = camera height above the road (m), added to the
-    // path/lead z so they sit on the road. qcamera/fcamera pinhole; ecamera fisheye
-    // (equidistant). qcamera is a uniform downscale of the 1928x1208 sensor (f 2648).
-    let mut out = json!({
-        "qcamera": {"fisheye": false, "fx": 722.4, "fy": 722.4, "cx": 263.0, "cy": 165.0, "pitch": 0.0, "yaw": 0.0, "roll": 0.0, "h": 1.2},
-        "fcamera": {"fisheye": false, "fx": 1846.0, "fy": 1846.0, "cx": 672.0, "cy": 380.0, "pitch": 0.0, "yaw": 0.0, "roll": 0.0, "h": 1.2},
-        "ecamera": {"fisheye": true, "fx": 395.0, "fy": 395.0, "cx": 672.0, "cy": 380.0, "pitch": 0.0, "yaw": 0.0, "roll": 0.0, "h": 1.2}
-    });
-    if let Some(mut saved) = v.and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
-        // Legacy flat format (pre per-camera) → treat as the qcamera profile.
-        if saved.get("qcamera").is_none() && saved.get("fx").is_some() {
-            saved = json!({ "qcamera": saved });
-        }
-        if let (Some(o), Some(s)) = (out.as_object_mut(), saved.as_object()) {
-            for (cam, cv) in s {
-                let entry = o.entry(cam.clone()).or_insert_with(|| json!({}));
-                if let (Some(eo), Some(so)) = (entry.as_object_mut(), cv.as_object()) {
-                    for (k, val) in so {
-                        eo.insert(k.clone(), val.clone());
-                    }
-                }
-            }
-        }
+    let mut saved = v.and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or_else(|| json!({}));
+    // Legacy flat format (pre per-camera) → treat as the qcamera profile.
+    if saved.get("qcamera").is_none() && saved.get("fx").is_some() {
+        saved = json!({ "qcamera": saved });
     }
-    Ok(Json(out))
+    Ok(Json(saved))
 }
 
 /// POST /v1/admin/cam-calib — save the calibration (stored verbatim as JSON).
