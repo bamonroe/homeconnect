@@ -3,7 +3,7 @@
 //! open; otherwise the device-view rules apply.
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -13,6 +13,8 @@ use crate::access;
 use crate::auth::Auth;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use serde::Deserialize;
+
 use crate::storage::blob_key;
 
 /// Route-serve authorization: a public route is open to anyone; otherwise the
@@ -189,6 +191,104 @@ pub async fn subs(
     check_route_access(&state, &fullname, dongle, auth).await?;
     let path = state.blobs.path_for(&crate::subs::subs_key(dongle, timestamp));
     serve_file(&path, "text/vtt; charset=utf-8", &headers).await
+}
+
+/// Query for the clip endpoint: which camera, and the time range (seconds from
+/// the start of the drive).
+#[derive(Deserialize)]
+pub struct ClipQuery {
+    pub cam: Option<String>,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+}
+
+/// GET /v1/route/:fullname/clip?cam=&start=&end= — cut a time range out of the
+/// drive's stitched movie into a standalone MP4. Re-encoded so the cut is
+/// frame-accurate (a stream copy would start at the previous keyframe) and the
+/// file plays/seeks anywhere.
+pub async fn clip(
+    State(state): State<AppState>,
+    Path(fullname): Path<String>,
+    Query(q): Query<ClipQuery>,
+    auth: Option<Auth>,
+) -> AppResult<Response> {
+    let (dongle, timestamp) = crate::storage::split_fullname(&fullname)?;
+    check_route_access(&state, &fullname, dongle, auth).await?;
+
+    let cam = q.cam.as_deref().unwrap_or("qcamera").to_string();
+    if !crate::movie::MOVIE_CAMS.contains(&cam.as_str()) {
+        return Err(AppError::BadRequest("unknown camera".into()));
+    }
+    let start = q.start.unwrap_or(0.0).max(0.0);
+    let end = q.end.ok_or_else(|| AppError::BadRequest("end is required".into()))?;
+    if !end.is_finite() || !start.is_finite() || end <= start + 0.1 {
+        return Err(AppError::BadRequest("end must be after start".into()));
+    }
+    if end - start > 600.0 {
+        return Err(AppError::BadRequest("clip too long (max 10 minutes)".into()));
+    }
+
+    let path = state
+        .blobs
+        .path_for(&crate::movie::movie_key(dongle, timestamp, &cam));
+    if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+        return Err(AppError::NotFound(
+            "no stitched movie for this camera yet — sync the drive and let it encode".into(),
+        ));
+    }
+
+    // MP4 can't be written to a pipe (not seekable), so encode to a temp file
+    // first and hand back the bytes. Small files, short clips.
+    let tmp = std::env::temp_dir().join(format!("hc-clip-{}.mp4", uuid::Uuid::new_v4()));
+    let tmp_s = tmp.to_string_lossy().to_string();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(300),
+        tokio::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-ss", &format!("{start:.3}"),
+                "-i", &path.to_string_lossy(),
+                "-t", &format!("{:.3}", end - start),
+                "-map", "0:v:0",
+                // Audio is optional: drives recorded without the mic have none.
+                "-map", "0:a:0?",
+                "-c:v", "libx264", "-crf", "20", "-preset", "veryfast",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "160k",
+                "-f", "mp4", &tmp_s,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::Other(anyhow::anyhow!("ffmpeg clip timed out")))?
+    .map_err(|e| AppError::Other(e.into()))?;
+
+    if !out.status.success() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        let msg = String::from_utf8_lossy(&out.stderr);
+        return Err(AppError::Other(anyhow::anyhow!(
+            "ffmpeg clip failed: {}",
+            msg.trim()
+        )));
+    }
+    let bytes = tokio::fs::read(&tmp)
+        .await
+        .map_err(|e| AppError::Other(e.into()))?;
+    let _ = tokio::fs::remove_file(&tmp).await;
+
+    let filename = format!("{timestamp}--{cam}--{start:.0}s-{end:.0}s.mp4");
+    Ok((
+        [
+            (header::CONTENT_TYPE, "video/mp4".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 /// Stream a file from disk with HTTP Range support (206 when requested).

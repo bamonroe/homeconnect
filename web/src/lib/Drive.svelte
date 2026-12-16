@@ -125,6 +125,9 @@
   let curT = $state(0);
   let tnow = $state(null); // current telemetry sample
   let rate = $state(1);    // playback speed
+  let clipStart = $state('');
+  let clipEnd = $state('');
+  let clipMsg = $state('');
   let cam = $state(localStorage.getItem('hc_cam') || 'qcamera');
 
   // Movable panes on a dense CSS grid. Each pane spans `cols` of GRID_COLS columns
@@ -505,6 +508,23 @@
     return `${m}:${String(sec).padStart(2, '0')}`;
   }
 
+  // "m:ss" / "h:mm:ss" / plain seconds → seconds (null when unparsable).
+  function parseTs(s) {
+    if (!s || !s.trim()) return null;
+    const p = s.trim().split(':').map(Number);
+    if (p.some((n) => Number.isNaN(n))) return null;
+    return p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p.length === 2 ? p[0] * 60 + p[1] : p[0];
+  }
+
+  // Export the selected time range of the current camera's stitched movie.
+  function exportClip() {
+    const s = parseTs(clipStart) ?? curT;
+    const e = parseTs(clipEnd) ?? s + 30;
+    if (!(e > s + 0.1)) { clipMsg = 'End must be after start.'; return; }
+    clipMsg = '';
+    window.location = api.clipUrl(route.fullname, cam, s.toFixed(1), e.toFixed(1));
+  }
+
   let mapReady = false;
   let drawn = false;
   // Draw exactly once, when BOTH the map style is loaded and coords are fetched
@@ -709,6 +729,16 @@
                 <input type="range" min="0" max="4" step="0.1" value={volume} oninput={(e) => setVolume(+e.currentTarget.value)} />
                 <span class="muted small vval">{Math.round(volume * 100)}%</span>
               </label>
+              {#if movies[cam]?.ready}
+                <span class="clip" title="Export a time range of this drive as an MP4 (mm:ss, max 10 min)">
+                  <span class="muted small">Clip</span>
+                  <input class="t" bind:value={clipStart} placeholder={fmtT(curT)} />
+                  <span class="muted small">–</span>
+                  <input class="t" bind:value={clipEnd} placeholder={fmtT(curT + 30)} />
+                  <button class="ghost" onclick={exportClip}>Export</button>
+                  {#if clipMsg}<span class="muted small">{clipMsg}</span>{/if}
+                </span>
+              {/if}
             </div>
             {#if showOverlay && !OVERLAY_CAMS.includes(cam)}
               <div class="muted small pad">The overlay needs a road camera — switch to Road, Road HD, or Wide.</div>
@@ -843,6 +873,8 @@
   .vol input { width: 84px; }
   .vol .vicon { font-size: 13px; }
   .vol .vval { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
+  .clip { display: inline-flex; align-items: center; gap: 6px; }
+  .clip .t { width: 58px; background: var(--panel-2); border: 1px solid var(--border); color: inherit; border-radius: 6px; padding: 3px 6px; font: inherit; font-size: 12px; }
   .rates { display: flex; gap: 4px; }
   .rate { padding: 3px 8px; font-size: 12px; }
   .rate.active { border-color: var(--accent); color: var(--accent); }
