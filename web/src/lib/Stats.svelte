@@ -6,9 +6,12 @@
 
   let s = $state(null);
   let error = $state('');
-  let mapEl;
-  let paths = null;
-  let mapDone = false;
+  // These must be reactive: the map is drawn from an $effect that waits for both
+  // the bound container and the fetched paths. As plain `let`s the effect only
+  // ran once at mount (both still null) and the all-drives map stayed blank.
+  let mapEl = $state(null);
+  let paths = $state(null);
+  let mapDone = $state(false);
 
   const STYLE = {
     version: 8,

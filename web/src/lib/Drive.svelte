@@ -125,7 +125,9 @@
   let curT = $state(0);
   let tnow = $state(null); // current telemetry sample
   let rate = $state(1);    // playback speed
-  let cam = $state(localStorage.getItem('hc_cam') || 'qcamera');
+  // Default to the sharp Road HD camera when the drive has it (qcamera is only
+  // 526x330); the onMount check below falls back to Road for drives without it.
+  let cam = $state(localStorage.getItem('hc_cam') || ((route.maxcamera ?? -1) >= 0 ? 'fcamera' : 'qcamera'));
 
   // Movable panes on a dense CSS grid. Each pane spans `cols` of GRID_COLS columns
   // and `rows` of fixed-height rows; dense auto-flow backfills gaps so a short pane
