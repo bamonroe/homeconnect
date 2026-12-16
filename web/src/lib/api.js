@@ -105,6 +105,9 @@ export const api = {
     req('POST', `/v1/route/${encodeURIComponent(fullname)}/public`, { public: isPublic }),
   movieUrl: (fullname, cam) =>
     `/v1/route/${encodeURIComponent(fullname)}/movie/${cam}.mp4?sig=${getToken()}`,
+  // Cut a time range out of a stitched movie (seconds from drive start).
+  clipUrl: (fullname, cam, start, end) =>
+    `/v1/route/${encodeURIComponent(fullname)}/clip?cam=${cam}&start=${start}&end=${end}&sig=${getToken()}`,
   // Whisper-generated subtitles for a drive (one WebVTT per route).
   routeSubs: (fullname) => req('GET', `/v1/route/${encodeURIComponent(fullname)}/subs`),
   subsUrl: (fullname) =>

@@ -64,6 +64,10 @@ transcoding, plus log **retention**) than the fleet-oriented stacks.
   MP4 with the audio muxed in. The Drive view plays that directly (native seek +
   sound, no HLS or sync tricks) when it's ready, and it's offered as a clean
   "watchable" download alongside the raw backup.
+- **Export a clip** — in the Drive view a Clip control cuts a time range
+  (`mm:ss`–`mm:ss`, up to 10 minutes) out of the selected camera's stitched movie
+  and downloads it as a standalone MP4, re-encoded so the cut is frame-accurate
+  (`GET /v1/route/{fullname}/clip?cam=&start=&end=`; needs that camera's movie).
 - **Manage data** — per drive, download selected file types as a (stored) zip, or
   delete them off the server **and/or off the comma device** (over SSH) to reclaim
   the device's storage. Auto-prune (Settings) can delete each device copy right
