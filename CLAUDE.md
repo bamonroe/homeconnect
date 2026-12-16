@@ -208,6 +208,7 @@ macros).
   `SelfdriveStateSP` handlers so a lateral-only engage/disengage still emits a
   timeline event. Telemetry emission is gated until the first state event of a
   segment so there's no boundary flicker.
+- **Model overlay is per-camera, not per-model-camera**: modelV2's 3D points are in the calibration frame (`liveCalibration.rpyCalib` = device_from_calib). `model.json` records the device type (`device`: `mici`/`tici`) and `liveCalibration.wideFromDeviceEuler` (`wide_rpy`); the SPA picks openpilot's `DEVICE_CAMERAS` intrinsics for the device and projects road/qcamera with `device_from_calib`, and ecamera with `wide_from_device @ device_from_calib` (equidistant fisheye). qcamera 526×330 is the road frame scaled non-uniformly (fx and fy scale separately). Saved `cam-calib` entries are per-camera *overrides* merged over these device defaults — GET `/v1/admin/cam-calib` returns only what was saved. After changing `extract_model`, run `reparse-rlog` (`reparse-model`) to regenerate `model.json`; old blobs lack `device`/`wide_rpy` and fall back to tici intrinsics.
 - **VAAPI**: prod compose passes `/dev/dri` + `group_add` (host `render` gid); the
   image ships mesa + intel VAAPI drivers. Device is runtime-selectable (settings
   table key `transcode_device`); GPU failures fall back to CPU per-transcode. An

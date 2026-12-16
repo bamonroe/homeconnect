@@ -289,17 +289,29 @@
   let showModel = $state(localStorage.getItem('hc_showModel') === '1');
   let modelFrames = $state([]);
   let modelRpy = $state([0, 0, 0]);
+  // wide camera pose relative to the device (from liveCalibration); the device
+  // type picks the camera intrinsics (comma 4/mici vs comma 3X/tici).
+  let modelWideRpy = $state([0, 0, 0]);
+  let modelDevice = $state('tici');
   let modelLoading = $state(false);
-  let modelTried = false;
+  let modelPromise = null;
   async function loadModel() {
-    if (modelTried) return;
-    modelTried = true;
-    modelLoading = true;
-    const nums = route.segment_numbers?.length ? route.segment_numbers : [0];
-    const chunks = await Promise.all(nums.map((n) => fetchJson(seg(n, 'model.json'))));
-    modelFrames = chunks.filter(Boolean).flatMap((c) => c.frames || []);
-    modelRpy = chunks.find(Boolean)?.rpy || [0, 0, 0];
-    modelLoading = false;
+    if (modelPromise) return modelPromise;
+    modelPromise = (async () => {
+      modelLoading = true;
+      try {
+        const nums = route.segment_numbers?.length ? route.segment_numbers : [0];
+        const chunks = await Promise.all(nums.map((n) => fetchJson(seg(n, 'model.json'))));
+        modelFrames = chunks.filter(Boolean).flatMap((c) => c.frames || []);
+        const meta = chunks.find(Boolean);
+        modelRpy = meta?.rpy || [0, 0, 0];
+        modelWideRpy = meta?.wide_rpy || [0, 0, 0];
+        modelDevice = meta?.device || 'tici';
+      } finally {
+        modelLoading = false;
+      }
+    })();
+    return modelPromise;
   }
   function toggleModel() {
     showModel = !showModel;
@@ -310,11 +322,25 @@
   // On-video model overlay + per-camera calibration.
   const OVERLAY_CAMS = ['qcamera', 'fcamera', 'ecamera']; // road-facing
   const CAM_DIMS = { qcamera: [526, 330], fcamera: [1344, 760], ecamera: [1344, 760] };
-  const CALIB_DEFAULTS = {
-    qcamera: { fisheye: false, fx: 722.4, fy: 722.4, cx: 263, cy: 165, pitch: 0, yaw: 0, roll: 0, h: 1.2 },
-    fcamera: { fisheye: false, fx: 1846, fy: 1846, cx: 672, cy: 380, pitch: 0, yaw: 0, roll: 0, h: 1.2 },
-    ecamera: { fisheye: true, fx: 395, fy: 395, cx: 672, cy: 380, pitch: 0, yaw: 0, roll: 0, h: 1.2 },
-  };
+  // Camera intrinsics per comma device, from openpilot's DEVICE_CAMERAS
+  // (common/transformations/camera.py):
+  //   mici (comma 4, os04c10 sensor): road 1344x760 f=1141.5, wide fisheye
+  //     1344x760 f=425.25. qcamera is the road frame scaled to 526x330 — because
+  //     1344x760 -> 526x330 is not aspect-preserving, fx and fy scale separately.
+  //   tici (comma 3X, ar0231/ox03c10): the original defaults.
+  // The model's own frame is the calibration ("calib") frame; rpyCalib is
+  // device_from_calib. Road projects via view_from_device @ device_from_calib,
+  // wide via view_from_device @ wide_from_device @ device_from_calib (the
+  // wide_rpy rotation) — that is what the "remap to whichever camera is shown"
+  // needs; the model overlay is not tied to one camera.
+  function baseCalibDefaults(device) {
+    const mici = device === 'mici';
+    return {
+      qcamera: { fisheye: false, fx: mici ? 1141.5 * 526 / 1344 : 722.4, fy: mici ? 1141.5 * 330 / 760 : 722.4, cx: 263, cy: 165, pitch: 0, yaw: 0, roll: 0, h: 1.2 },
+      fcamera: { fisheye: false, fx: mici ? 1141.5 : 1846, fy: mici ? 1141.5 : 1846, cx: 672, cy: 380, pitch: 0, yaw: 0, roll: 0, h: 1.2 },
+      ecamera: { fisheye: true, fx: mici ? 425.25 : 395, fy: mici ? 425.25 : 395, cx: 672, cy: 380, pitch: 0, yaw: 0, roll: 0, h: 1.2 },
+    };
+  }
   let showOverlay = $state(localStorage.getItem('hc_showOverlay') === '1');
   let calibrating = $state(false);
   let calib = $state(null); // full per-camera object
@@ -326,22 +352,34 @@
   let overlayOk = $derived(showOverlay && OVERLAY_CAMS.includes(cam) && modelFrames.length > 0 && !!camCalib);
   async function loadCalib() {
     if (calib) return;
-    // Public viewers can't read the admin calibration; fall back to defaults
-    // (good enough for the overlay) instead of a doomed request.
-    if (readonly) { calib = structuredClone(CALIB_DEFAULTS); return; }
-    try { calib = await api.camCalib(); } catch { calib = structuredClone(CALIB_DEFAULTS); }
+    // The device type (from model.json) selects the intrinsics defaults.
+    await loadModel();
+    const base = baseCalibDefaults(modelDevice);
+    // Public viewers can't read the admin calibration; use the defaults.
+    if (readonly) { calib = structuredClone(base); return; }
+    let saved = {};
+    try { saved = await api.camCalib(); } catch { saved = {}; }
+    // Saved calibration = per-camera overrides (user-tuned fields only) merged
+    // over the device-specific defaults.
+    const merged = structuredClone(base);
+    if (saved && typeof saved === 'object') {
+      for (const [camId, cv] of Object.entries(saved)) {
+        if (merged[camId] && cv && typeof cv === 'object') Object.assign(merged[camId], cv);
+      }
+    }
+    calib = merged;
   }
   async function toggleOverlay() {
     showOverlay = !showOverlay;
     localStorage.setItem('hc_showOverlay', showOverlay ? '1' : '0');
-    if (showOverlay) { loadModel(); await loadCalib(); }
+    if (showOverlay) { await loadModel(); await loadCalib(); }
   }
   async function saveCalib() {
     try { await api.setCamCalib(calib); calibMsg = 'Calibration saved.'; setTimeout(() => (calibMsg = ''), 2500); }
     catch (e) { calibMsg = e.message; }
   }
   function resetCalib() {
-    calib = { ...calib, [cam]: { ...CALIB_DEFAULTS[cam] } };
+    calib = { ...calib, [cam]: { ...baseCalibDefaults(modelDevice)[cam] } };
     calibMsg = `Reset ${cam} to defaults (not yet saved).`;
   }
 
@@ -663,7 +701,7 @@
                 {/if}
               </video>
               {#if overlayOk}
-                <DriveOverlay frames={modelFrames} rpy={modelRpy} {curT} calib={camCalib} fisheye={camCalib?.fisheye} {nw} {nh} />
+                <DriveOverlay frames={modelFrames} rpy={modelRpy} wideRpy={modelWideRpy} wide={cam === 'ecamera'} {curT} calib={camCalib} fisheye={camCalib?.fisheye} {nw} {nh} />
               {/if}
               <audio bind:this={audioEl} style="display:none"></audio>
               {#if tnow}
