@@ -82,8 +82,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/admin/users/{identity}/password", post(api::users::admin_set_password))
         // device registration + pairing
+        // openpilot's api_get() builds "<host>/<endpoint>" and registration
+        // passes a trailing slash ("v2/pilotauth/"), so accept both spellings.
         .route("/v2/pilotauth", post(api::v2::pilotauth))
+        .route("/v2/pilotauth/", post(api::v2::pilotauth))
         .route("/v2/pilotpair", post(api::v2::pilotpair))
+        .route("/v2/pilotpair/", post(api::v2::pilotpair))
         // upload URL issuance
         .route("/v1.4/{dongle_id}/upload_url", get(api::v1::upload_url))
         .route("/v1.4/{dongle_id}/upload_url/", get(api::v1::upload_url))
