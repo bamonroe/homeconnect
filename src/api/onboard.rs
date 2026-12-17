@@ -146,7 +146,9 @@ install_tailscale() {
   ts_write_up
   ts_write_boot
   ts_start || return 1
-  "$TS/tailscale" --socket="$ST/tailscaled.sock" up $LS --authkey "$TS_AUTHKEY" --hostname "$TS_HOSTNAME" --accept-dns=true || return 1
+  # tailscaled runs as root; `up` mutates root-owned prefs and fails with
+  # "checkprefs access denied" unless run via sudo (comma has passwordless sudo).
+  sudo "$TS/tailscale" --socket="$ST/tailscaled.sock" up $LS --authkey "$TS_AUTHKEY" --hostname "$TS_HOSTNAME" --accept-dns=true || return 1
   echo "OK: tailscale up as ${TS_HOSTNAME}${TS_LOGIN:+ (login-server $TS_LOGIN)}"
 }
 
