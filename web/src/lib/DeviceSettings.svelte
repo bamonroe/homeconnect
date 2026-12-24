@@ -34,6 +34,8 @@
   let modelSel = $state('');
   let modelBusy = $state(false);
   let modelMsg = $state('');
+  let modelErr = $state(''); // the live read failed (usually a slow connection)
+  let modelLoading = $state(false);
   let modelFolders = $derived.by(() => {
     const av = model?.model?.available ?? [];
     const map = new Map();
@@ -45,8 +47,10 @@
     return [...map.entries()].map(([name, bundles]) => ({ name, bundles }));
   });
   async function loadModel() {
-    modelSel = ''; modelMsg = '';
-    try { model = await api.deviceModel(dev); } catch { model = null; }
+    modelSel = ''; modelMsg = ''; modelErr = ''; modelLoading = true;
+    try { model = await api.deviceModel(dev); }
+    catch (e) { model = null; modelErr = e.message; }
+    finally { modelLoading = false; }
   }
   async function switchModel() {
     if (modelSel === '') return;
@@ -357,6 +361,18 @@
             a cross-generation change may need a calibration reset.
           </p>
           {#if modelMsg}<p class="ok small">{modelMsg}</p>{/if}
+        {/if}
+      </div>
+    {/if}
+
+    {#if !model && (modelLoading || modelErr)}
+      <div class="card">
+        <h3>Driving model</h3>
+        {#if modelLoading}
+          <p class="muted small">Reading the models from the device…</p>
+        {:else}
+          <p class="muted small">Couldn't read the models from the device. Its connection may be slow. ({modelErr})</p>
+          <button onclick={loadModel}>Retry</button>
         {/if}
       </div>
     {/if}
