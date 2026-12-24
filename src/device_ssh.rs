@@ -27,6 +27,12 @@ const PULL_MAX: Duration = Duration::from_secs(1800);
 /// follow-up commands don't have to fight them for the link again.
 const HOLD_LINGER: Duration = Duration::from_secs(5);
 
+/// Cap what one transfer keeps in flight at 64 KB. scp's default (64 requests of
+/// up to 255 KB) queues ~16 MB per file, which on a slow uplink means round trips
+/// of 10-20 s for everything else. Home Wi-Fi's few-ms round trip still allows
+/// around 10 MB/s per transfer.
+const SCP_WINDOW: &[&str] = &["-X", "nrequests=2", "-X", "buffer=32768"];
+
 /// Number of foreground commands holding the link (including the linger).
 /// Bulk pulls on a slow uplink push the round trip to several seconds, which
 /// times out everything else, so pulls stop while this is above zero.
@@ -169,7 +175,7 @@ pub async fn pull_file(
         // A partial file from a dropped attempt must not count as progress.
         let _ = tokio::fs::remove_file(local).await;
         let mut cmd = Command::new("scp");
-        cmd.arg("-i").arg(&key).args(SSH_OPTS).arg(&source).arg(local);
+        cmd.arg("-i").arg(&key).args(SSH_OPTS).args(SCP_WINDOW).arg(&source).arg(local);
         cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
         tokio::select! {
             out = cmd.output() => {
