@@ -53,7 +53,7 @@ capnpc = "0.26"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
-tokio = { version = "1.52", features = ["full"] }
+tokio = { version = "1.52", features = ["full", "test-util"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"
 futures-util = "0.3"

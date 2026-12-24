@@ -525,7 +525,7 @@ pub async fn scan(state: &AppState, device: &Device, opts: SyncOpts) -> AppResul
            | sed -n 's/^yes://p' | head -1 | sed 's/\\\\:/:/g')\"; \
          find {REALDATA_DIR} -maxdepth 2 -type f 2>/dev/null"
     );
-    let listing = device_ssh::run(state, &addr, &cmd).await?;
+    let listing = device_ssh::run_background(state, &addr, &cmd).await?;
     let (metered, ssid) = parse_network(&listing);
     let road = is_road(
         is_road_enabled(state).await,
@@ -784,7 +784,7 @@ async fn maybe_prune(state: &AppState, addr: &str, dongle: &str, ts: &str, seg: 
         return;
     }
     let remote = format!("{REALDATA_DIR}/{ts}--{seg}/{file}");
-    match device_ssh::run(state, addr, &format!("rm -f '{remote}'")).await {
+    match device_ssh::run_background(state, addr, &format!("rm -f '{remote}'")).await {
         Ok(_) => tracing::debug!(%dongle, %ts, seg, %file, "autoprune: removed device copy"),
         Err(e) => tracing::warn!(%dongle, %ts, seg, %file, "autoprune: {e}"),
     }

@@ -8,17 +8,61 @@
 //! captured from the athena websocket connection.
 
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use tokio::process::Command;
+use tokio::sync::watch;
 
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 const SSH_USER: &str = "comma";
-const CMD_TIMEOUT: Duration = Duration::from_secs(20);
-/// Pulls can move tens of MB (full-res camera), so allow much longer than `run`.
-const PULL_TIMEOUT: Duration = Duration::from_secs(180);
+const CMD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pulls can move tens of MB (full-res camera) over a slow uplink, so a pull is
+/// given up only when it stops making progress, or at a generous overall cap.
+const PULL_STALL: Duration = Duration::from_secs(90);
+const PULL_MAX: Duration = Duration::from_secs(1800);
+/// How long pulls stay paused after a foreground command, so that a page's
+/// follow-up commands don't have to fight them for the link again.
+const HOLD_LINGER: Duration = Duration::from_secs(5);
+
+/// Number of foreground commands holding the link (including the linger).
+/// Bulk pulls on a slow uplink push the round trip to several seconds, which
+/// times out everything else, so pulls stop while this is above zero.
+static HOLDS: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::channel(0).0);
+
+/// Pauses bulk pulls until `HOLD_LINGER` after it is dropped.
+struct Hold;
+
+impl Hold {
+    fn new() -> Self {
+        HOLDS.send_modify(|n| *n += 1);
+        Hold
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let release = || HOLDS.send_modify(|n| *n -= 1);
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    tokio::time::sleep(HOLD_LINGER).await;
+                    release();
+                });
+            }
+            Err(_) => release(),
+        }
+    }
+}
+
+/// Wait until the link is (`true`) or isn't (`false`) held by a foreground command.
+async fn wait_held(held: bool) {
+    let mut rx = HOLDS.subscribe();
+    // The sender is a static, so this can't fail.
+    let _ = rx.wait_for(|n| (*n > 0) == held).await;
+}
 
 /// Shared ssh/scp hardening flags (no host-key prompt, no agent, key-only).
 const SSH_OPTS: &[&str] = &[
@@ -26,7 +70,7 @@ const SSH_OPTS: &[&str] = &[
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "UserKnownHostsFile=/dev/null",
     "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=10",
+    "-o", "ConnectTimeout=15",
     "-o", "LogLevel=ERROR",
 ];
 
@@ -67,8 +111,14 @@ pub async fn public_key(state: &AppState) -> AppResult<String> {
 }
 
 /// Run a command on the device, returning stdout. Errors on connect failure,
-/// timeout, or non-zero exit.
+/// timeout, or non-zero exit. Bulk pulls pause while it runs.
 pub async fn run(state: &AppState, addr: &str, command: &str) -> AppResult<String> {
+    let _hold = Hold::new();
+    run_background(state, addr, command).await
+}
+
+/// `run` for the sync's own housekeeping: doesn't pause the pulls.
+pub async fn run_background(state: &AppState, addr: &str, command: &str) -> AppResult<String> {
     if addr.is_empty() {
         return Err(AppError::BadRequest("device address unknown (not seen online yet)".into()));
     }
@@ -77,6 +127,8 @@ pub async fn run(state: &AppState, addr: &str, command: &str) -> AppResult<Strin
     let target = format!("{SSH_USER}@{addr}");
     let mut cmd = Command::new("ssh");
     cmd.arg("-i").arg(&key).args(SSH_OPTS).arg(&target).arg(command);
+    // Without this a timed-out ssh keeps running after we stop waiting for it.
+    cmd.kill_on_drop(true);
     let out = tokio::time::timeout(CMD_TIMEOUT, cmd.stdin(std::process::Stdio::null()).output())
         .await
         .map_err(|_| AppError::Other(anyhow::anyhow!("ssh timed out")))?
@@ -93,9 +145,10 @@ pub async fn run(state: &AppState, addr: &str, command: &str) -> AppResult<Strin
     }
 }
 
-/// Copy a remote file off the device to a local path via `scp`. Binary-safe and
-/// allowed a long timeout (full-res camera segments are tens of MB). The caller
-/// supplies an absolute `remote` path; `local` is created/overwritten.
+/// Copy a remote file off the device to a local path via `scp`. Binary-safe.
+/// Steps aside for foreground commands (`run`): the transfer is dropped and
+/// starts over once they're done. The caller supplies an absolute `remote`
+/// path; `local` is created/overwritten.
 pub async fn pull_file(
     state: &AppState,
     addr: &str,
@@ -111,12 +164,23 @@ pub async fn pull_file(
     // (realdata paths don't). Pass it as `user@addr:/abs/path`.
     let source = format!("{SSH_USER}@{addr}:{remote}");
 
-    let mut cmd = Command::new("scp");
-    cmd.arg("-i").arg(&key).args(SSH_OPTS).arg(&source).arg(local);
-    let out = tokio::time::timeout(PULL_TIMEOUT, cmd.stdin(std::process::Stdio::null()).output())
-        .await
-        .map_err(|_| AppError::Other(anyhow::anyhow!("scp timed out")))?
-        .map_err(|e| AppError::Other(anyhow::anyhow!("scp spawn: {e}")))?;
+    let out = loop {
+        wait_held(false).await;
+        // A partial file from a dropped attempt must not count as progress.
+        let _ = tokio::fs::remove_file(local).await;
+        let mut cmd = Command::new("scp");
+        cmd.arg("-i").arg(&key).args(SSH_OPTS).arg(&source).arg(local);
+        cmd.stdin(std::process::Stdio::null()).kill_on_drop(true);
+        tokio::select! {
+            out = cmd.output() => {
+                break out.map_err(|e| AppError::Other(anyhow::anyhow!("scp spawn: {e}")))?;
+            }
+            _ = wait_held(true) => continue,
+            why = gave_up(local) => {
+                return Err(AppError::Other(anyhow::anyhow!("scp {why}")));
+            }
+        }
+    };
 
     if out.status.success() {
         Ok(())
@@ -126,5 +190,45 @@ pub async fn pull_file(
             "scp {remote} from {addr} failed: {}",
             err.trim()
         )))
+    }
+}
+
+/// Resolves when a transfer into `local` should be abandoned: the file hasn't
+/// grown for `PULL_STALL`, or it has been going for `PULL_MAX`.
+async fn gave_up(local: &std::path::Path) -> &'static str {
+    let start = tokio::time::Instant::now();
+    let (mut size, mut grew) = (0, start);
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let now = tokio::time::Instant::now();
+        let len = tokio::fs::metadata(local).await.map(|m| m.len()).unwrap_or(0);
+        if len > size {
+            (size, grew) = (len, now);
+        }
+        if now - grew >= PULL_STALL {
+            return "stalled";
+        }
+        if now - start >= PULL_MAX {
+            return "timed out";
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn holds_pause_pulls_and_linger() {
+        wait_held(false).await; // nothing held: returns at once
+        let (a, b) = (Hold::new(), Hold::new());
+        wait_held(true).await;
+        drop(a);
+        tokio::time::sleep(HOLD_LINGER * 2).await;
+        assert_eq!(*HOLDS.borrow(), 1, "the second command still holds");
+        let t = tokio::time::Instant::now();
+        drop(b);
+        wait_held(false).await;
+        assert!(t.elapsed() >= HOLD_LINGER);
     }
 }
