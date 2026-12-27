@@ -35,16 +35,28 @@ pub struct Patch {
     pub diff: &'static str,
 }
 
-pub const PATCHES: &[Patch] = &[Patch {
-    name: "deleter-logs-last",
-    title: "Keep logs longest when storage runs low",
-    description: "When the comma runs low on space (under 10% or 5 GB free), its log deleter normally \
-        removes whole drive segments, logs and all, oldest first. With this patch it deletes video first: \
-        the full-size camera files, then the small preview video, oldest segment first. The logs \
-        (rlog, qlog) that homeconnect pulls go only once no video is left.",
-    target: "openpilot/system/loggerd/deleter.py",
-    diff: include_str!("../device/patches/deleter-logs-last.patch"),
-}];
+pub const PATCHES: &[Patch] = &[
+    Patch {
+        name: "deleter-logs-last",
+        title: "Keep logs longest when storage runs low",
+        description: "When the comma runs low on space (under 10% or 5 GB free), its log deleter normally \
+            removes whole drive segments, logs and all, oldest first. With this patch it deletes video first: \
+            the full-size camera files, then the small preview video, oldest segment first. The logs \
+            (rlog, qlog) that homeconnect pulls go only once no video is left.",
+        target: "openpilot/system/loggerd/deleter.py",
+        diff: include_str!("../device/patches/deleter-logs-last.patch"),
+    },
+    Patch {
+        name: "hold-set-speed",
+        title: "Reach the set speed on clear road",
+        description: "Above about 35 mph the driving model often stops accelerating well below the cruise speed you \
+            set, even on an empty road. With this patch the car keeps accelerating gently (up to 0.7 m/s²) towards the \
+            set speed while the model is neither braking nor planning to slow down. The model's braking and stops, \
+            following distance and slowing for curves still apply. Experimental: it changes how the car drives.",
+        target: "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
+        diff: include_str!("../device/patches/hold-set-speed.patch"),
+    },
+];
 
 pub fn find(name: &str) -> Option<&'static Patch> {
     PATCHES.iter().find(|p| p.name == name)
@@ -217,24 +229,26 @@ mod tests {
         if std::process::Command::new("git").arg("--version").output().is_err() {
             return;
         }
-        let p = &PATCHES[0];
-        let dir = tempfile::tempdir().unwrap();
-        let repo = dir.path();
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("device/patches/base/2ee18a8").join(p.target);
-        let dst = repo.join(p.target);
-        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-        std::fs::copy(&base, &dst).unwrap();
-        let sh = |cmd: &str| {
-            let cmd = cmd.replace(REPO, repo.to_str().unwrap());
-            let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
-            String::from_utf8_lossy(&out.stdout).to_string()
-        };
-        std::process::Command::new("git").arg("init").arg("-q").arg(repo).status().unwrap();
-        assert_eq!(parse_status(&sh(&status_cmd())).1, vec!["not_applied"]);
-        let f = feed(p);
-        sh(&format!("cd {REPO} && {f} | git apply - && echo ok"));
-        assert_eq!(parse_status(&sh(&status_cmd())).1, vec!["applied"]);
-        std::fs::write(&dst, "# replaced by a new release\n").unwrap();
-        assert_eq!(parse_status(&sh(&status_cmd())).1, vec!["conflict"]);
+        for (i, (p, commit)) in PATCHES.iter().zip(["2ee18a8", "42be489"]).enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("device/patches/base").join(commit).join(p.target);
+            let dst = repo.join(p.target);
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::copy(&base, &dst).unwrap();
+            let sh = |cmd: &str| {
+                let cmd = cmd.replace(REPO, repo.to_str().unwrap());
+                let out = std::process::Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+                String::from_utf8_lossy(&out.stdout).to_string()
+            };
+            let state = || parse_status(&sh(&status_cmd())).1[i].clone();
+            std::process::Command::new("git").arg("init").arg("-q").arg(repo).status().unwrap();
+            assert_eq!(state(), "not_applied", "{}", p.name);
+            let f = feed(p);
+            sh(&format!("cd {REPO} && {f} | git apply - && echo ok"));
+            assert_eq!(state(), "applied", "{}", p.name);
+            std::fs::write(&dst, "# replaced by a new release\n").unwrap();
+            assert_eq!(state(), "conflict", "{}", p.name);
+        }
     }
 }

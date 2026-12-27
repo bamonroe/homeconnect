@@ -25,7 +25,11 @@ case "$name" in
   deleter-logs-last)
     base="$here/device/patches/base/2ee18a8"
     target="openpilot/system/loggerd/deleter.py"
-    test="test_deleter_patch.py" ;;
+    test="test_deleter_patch.py"; var=DELETER_PY; deps="" ;;
+  hold-set-speed)
+    base="$here/device/patches/base/42be489"
+    target="openpilot/selfdrive/controls/lib/longitudinal_planner.py"
+    test="test_hold_set_speed_patch.py"; var=PLANNER_PY; deps="numpy" ;;
   *) echo "unknown patch $name" >&2; exit 1 ;;
 esac
 
@@ -38,7 +42,7 @@ case "$cmd" in
       && git apply --reverse --check "$patch") \
       || { echo "$name: does not apply to the pinned stock file" >&2; exit 1; }
     echo "$name: applies and reverses cleanly"
-    docker run --rm -v "$tmp/$target:/d/deleter.py:ro" -v "$here/device/tests:/t:ro" \
-      -e DELETER_PY=/d/deleter.py python:3.12-slim python "/t/$test" ;;
+    docker run --rm -v "$tmp/$target:/d/patched.py:ro" -v "$here/device/tests:/t:ro" -e "$var=/d/patched.py" \
+      python:3.12-slim sh -c "${deps:+pip install -q --root-user-action=ignore --disable-pip-version-check $deps && }python /t/$test" ;;
   *) echo "unknown command $cmd" >&2; exit 1 ;;
 esac
