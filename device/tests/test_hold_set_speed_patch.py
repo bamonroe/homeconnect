@@ -89,10 +89,10 @@ def make():
     return planner.LongitudinalPlanner(NS(openpilotLongitudinalControl=True, longitudinalActuatorDelay=0.5), None)
 
 
-def step(p, v=42 * MPH, vset=55 * MPH, model=0.0, plan=None, stop=False, on=True, a=0.0):
+def step(p, v=42 * MPH, vset=55 * MPH, model=0.0, plan=None, stop=False, on=True, a=0.0, personality=1):
     plan = [v] * 33 if plan is None else plan
     p.update({"carState": NS(vEgo=v, aEgo=a, vCruise=vset * 3.6, standstill=False),
-              "selfdriveState": NS(personality=1, enabled=on),
+              "selfdriveState": NS(personality=personality, enabled=on),
               "controlsState": NS(forceDecel=False, longControlState=1 if on else 0),
               "radarState": None, "vehicleParameters": NS(roll=0.0),
               "modelV2": NS(action=NS(desiredAcceleration=model, shouldStop=stop),
@@ -106,22 +106,40 @@ def settle(p, n=200, **k):
     return out
 
 
+def drive(personality, secs, v=42 * MPH):
+    p, vs, out = make(), [v], []
+    for _ in range(int(secs / DT)):
+        out.append(step(p, v=vs[-1], personality=personality))
+        vs.append(vs[-1] + out[-1] * DT)
+    return np.array(vs), np.array(out)
+
+
 def test_reaches_set_speed():
     """The stall seen on the road: 42 mph with cruise at 55, clear road, model asking for ~0."""
-    p, v = make(), 42 * MPH
-    out = []
-    for _ in range(int(30 / DT)):
-        out.append(step(p, v=v))
-        v += out[-1] * DT
-    assert v > 54 * MPH, v / MPH
-    assert v < 55.3 * MPH, v / MPH
-    assert max(out) <= planner.HOLD_ACCEL + 1e-6
-    assert max(abs(np.diff(out))) / DT < 1.0, "comes in gently"
+    for personality, secs in ((0, 30), (1, 40), (2, 55)):
+        v, out = drive(personality, secs)
+        assert v[-1] > 54 * MPH, (personality, v[-1] / MPH)
+        assert v.max() <= 55 * MPH, (personality, v.max() / MPH)
+        assert max(abs(np.diff(out))) / DT < 1.0, "comes in gently"
+
+
+def test_profiles_differ():
+    peak = [drive(p, 30)[1].max() for p in (0, 1, 2)]
+    assert np.allclose(peak, planner.HOLD_ACCEL, atol=0.01), peak
+    assert peak[0] > peak[1] > peak[2]
+
+
+def test_eases_off_near_the_set_speed():
+    for personality in (0, 1, 2):
+        v, out = drive(personality, 60)
+        at = lambda below: out[np.argmax(v[:-1] >= (55 - below) * MPH)]
+        assert out.max() > at(4) > at(2) > at(1), personality
+        assert at(2) < 0.4 * planner.HOLD_ACCEL[personality], personality
 
 
 def test_model_braking_passes_through_at_once():
     p = make()
-    assert settle(p) > 0.65
+    assert settle(p) > 0.33
     assert step(p, model=-0.8) == -0.8
     assert p.hold_set_speed.gate == 0.0
 

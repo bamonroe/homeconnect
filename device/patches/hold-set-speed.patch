@@ -1,13 +1,14 @@
 diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
-index e76f9aa..6089457 100755
+index e76f9aa..b9abbc4 100755
 --- a/openpilot/selfdrive/controls/lib/longitudinal_planner.py
 +++ b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
-@@ -23,6 +23,46 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
+@@ -23,6 +23,49 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
  A_CRUISE_MIN = -0.5
  CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
  
 +# homeconnect: hold-set-speed
-+HOLD_ACCEL = 0.7                    # m/s^2, the most this ever asks for
++HOLD_ACCEL = [0.7, 0.35, 0.25]      # m/s^2, the most this ever asks for: aggressive, standard, relaxed
++HOLD_TAPER = [0.25, 0.13, 0.10]     # 1/s, times the speed still to gain: eases off over the last ~6 mph
 +HOLD_V_EGO_BP = [14.5, 17.0]        # m/s (32-38 mph): off below, full above
 +HOLD_MODEL_ACCEL_BP = [-0.3, -0.1]  # m/s^2: off when the model brakes harder than the first
 +HOLD_PLAN_DROP_BP = [0.5, 1.5]      # m/s the model's 10 s plan falls below the current speed: full below, off above
@@ -19,7 +20,7 @@ index e76f9aa..6089457 100755
 +class HoldSetSpeed:
 +  """homeconnect: the driving model's acceleration fades to ~0 below the set speed on clear road, and the planner
 +  takes the lowest request, so the car never reaches it. While the model neither brakes nor plans to slow down,
-+  lift its request towards HOLD_ACCEL so the cruise law and the lead MPC decide instead. Never lowers a request,
++  lift its request towards HOLD_ACCEL (easing off near the set speed) so the cruise law and the lead MPC decide instead. Never lowers a request,
 +  and never touches those two or shouldStop."""
 +  def __init__(self, dt):
 +    self.dt = dt
@@ -31,9 +32,11 @@ index e76f9aa..6089457 100755
 +    self.gate = 0.0
 +    self.accel_filter.initialized = self.drop_filter.initialized = False
 +
-+  def update(self, sm, output_a_target_e2e):
++  def update(self, sm, output_a_target_e2e, v_cruise):
 +    model = sm['modelV2']
 +    v_ego = sm['carState'].vEgo
++    profile = min(int(sm['selfdriveState'].personality), len(HOLD_ACCEL) - 1)
++    hold_accel = min(HOLD_ACCEL[profile], HOLD_TAPER[profile] * max(v_cruise - v_ego, 0.0))
 +    accel = min(model.action.desiredAcceleration, output_a_target_e2e)
 +    self.accel_filter.update(accel)
 +    self.drop_filter.update(v_ego - min(model.velocity.x) if len(model.velocity.x) else v_ego)
@@ -44,12 +47,12 @@ index e76f9aa..6089457 100755
 +                   np.interp(self.accel_filter.x, HOLD_MODEL_ACCEL_BP, [0.0, 1.0]),
 +                   np.interp(self.drop_filter.x, HOLD_PLAN_DROP_BP, [1.0, 0.0]))
 +      self.gate = float(np.clip(target, self.gate - HOLD_FALL * self.dt, self.gate + HOLD_RISE * self.dt))
-+    return output_a_target_e2e + self.gate * max(HOLD_ACCEL - output_a_target_e2e, 0.0)
++    return output_a_target_e2e + self.gate * max(hold_accel - output_a_target_e2e, 0.0)
 +
  
  def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt):
    target_accel = smooth_value(v_cruise - v_ego, a_cruise_prev, tau=1.0, dt=dt)
-@@ -42,6 +82,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
+@@ -42,6 +85,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
      self.dt = dt
      self.accel_boost = AccelBoost()
      self.curve_speed = CurveSpeed(dt)
@@ -57,7 +60,7 @@ index e76f9aa..6089457 100755
  
      self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
      self.a_cruise = init_a
-@@ -76,6 +117,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
+@@ -76,6 +120,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
        self.a_cruise = self.output_a_target
        self.accel_boost.reset()
        self.curve_speed.reset()
@@ -65,11 +68,11 @@ index e76f9aa..6089457 100755
  
      # Prevent divergence, smooth in current v_ego
      self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
-@@ -119,6 +161,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
+@@ -119,6 +164,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
      cruise_should_stop = should_stop(v_ego, self.a_cruise)
  
      output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
-+    output_a_target_e2e = self.hold_set_speed.update(sm, output_a_target_e2e)
++    output_a_target_e2e = self.hold_set_speed.update(sm, output_a_target_e2e, v_cruise)
  
      candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                    (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
