@@ -89,10 +89,11 @@ def make():
     return planner.LongitudinalPlanner(NS(openpilotLongitudinalControl=True, longitudinalActuatorDelay=0.5), None)
 
 
+# personality is a capnp enum on the device: it has .raw, and int() on it raises (that crashed plannerd once)
 def step(p, v=42 * MPH, vset=55 * MPH, model=0.0, plan=None, stop=False, on=True, a=0.0, personality=1):
     plan = [v] * 33 if plan is None else plan
     p.update({"carState": NS(vEgo=v, aEgo=a, vCruise=vset * 3.6, standstill=False),
-              "selfdriveState": NS(personality=personality, enabled=on),
+              "selfdriveState": NS(personality=NS(raw=personality), enabled=on),
               "controlsState": NS(forceDecel=False, longControlState=1 if on else 0),
               "radarState": None, "vehicleParameters": NS(roll=0.0),
               "modelV2": NS(action=NS(desiredAcceleration=model, shouldStop=stop),

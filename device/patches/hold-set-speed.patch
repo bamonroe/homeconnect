@@ -1,5 +1,5 @@
 diff --git a/openpilot/selfdrive/controls/lib/longitudinal_planner.py b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
-index e76f9aa..b9abbc4 100755
+index e76f9aa..2038d69 100755
 --- a/openpilot/selfdrive/controls/lib/longitudinal_planner.py
 +++ b/openpilot/selfdrive/controls/lib/longitudinal_planner.py
 @@ -23,6 +23,49 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
@@ -35,7 +35,7 @@ index e76f9aa..b9abbc4 100755
 +  def update(self, sm, output_a_target_e2e, v_cruise):
 +    model = sm['modelV2']
 +    v_ego = sm['carState'].vEgo
-+    profile = min(int(sm['selfdriveState'].personality), len(HOLD_ACCEL) - 1)
++    profile = min(sm['selfdriveState'].personality.raw, len(HOLD_ACCEL) - 1)
 +    hold_accel = min(HOLD_ACCEL[profile], HOLD_TAPER[profile] * max(v_cruise - v_ego, 0.0))
 +    accel = min(model.action.desiredAcceleration, output_a_target_e2e)
 +    self.accel_filter.update(accel)

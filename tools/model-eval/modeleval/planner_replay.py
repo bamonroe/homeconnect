@@ -57,7 +57,7 @@ def replay(mod, f, d, mv, speeds, accels, delay):
   for i in range(len(d)):
     CUR.speeds, CUR.accels, CUR.vT, CUR.aSP = speeds[i], accels[i], g["vT"][i], g["aSP"][i]
     sm = {"carState": NS(vEgo=g["v"][i], aEgo=g["a"][i], vCruise=g["vCruise"][i], standstill=g["standstill"][i] > 0),
-          "selfdriveState": NS(personality=int(g["pers"][i]), enabled=g["en"][i] > 0),
+          "selfdriveState": NS(personality=NS(raw=int(g["pers"][i])), enabled=g["en"][i] > 0),
           "controlsState": NS(forceDecel=g["force"][i] > 0, longControlState=int(g["lcs"][i])),
           "radarState": None, "vehicleParameters": NS(roll=0.0),
           "modelV2": NS(action=NS(desiredAcceleration=g["mA"][i], shouldStop=g["mStop"][i] > 0),
